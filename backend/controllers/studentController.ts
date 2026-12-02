@@ -726,7 +726,7 @@ export const updateStudent = async (req: Request, res: Response): Promise<void> 
       res.status(400).json({ message: 'Validation failed', errors: parsed.error.issues });
       return;
     }
-    const { name, batch, parentName, mobileNumber, whatsappNumber, email, currentLevel, level, classesNeeded, assignedTutor } = parsed.data;
+    const { name, batch, parentName, mobileNumber, whatsappNumber, email, currentLevel, level, classesNeeded, assignedTutor, status } = parsed.data;
     const studentId = req.params.id as string;
 
     const student = await Student.findById(studentId);
@@ -738,46 +738,44 @@ export const updateStudent = async (req: Request, res: Response): Promise<void> 
     // Handle batch change logic
     const oldBatchId = student.batch?._id ? student.batch._id.toString() : (typeof student.batch === 'string' ? student.batch : student.batch?.toString());
     const newBatchId = batch ? batch.toString() : undefined;
+    let oldBatchExists = false;
 
     if (oldBatchId && newBatchId && oldBatchId !== newBatchId) {
-      // Add to pastBatches before changing
-      if (!student.pastBatches) student.pastBatches = [];
-      const alreadyInPast = student.pastBatches.some((pb: any) => {
-        const pbId = pb.batch?._id ? pb.batch._id.toString() : pb.batch?.toString();
-        return pbId === oldBatchId;
-      });
-      if (!alreadyInPast) {
-        let oldBatchName = '';
-        let oldBatchSubject = '';
-        let oldTeacherId: any = undefined;
-        let oldTeacherName = '';
-        let oldSessions = 0;
-        try {
-          const oldBatchDoc = await Batch.findById(oldBatchId).populate('assignedTeacher', 'name email');
-          if (oldBatchDoc) {
-            oldBatchName = oldBatchDoc.name;
-            oldBatchSubject = oldBatchDoc.subject;
-            oldTeacherId = oldBatchDoc.assignedTeacher?._id || oldBatchDoc.assignedTeacher;
-            oldTeacherName = oldBatchDoc.assignedTeacher?.name || oldBatchDoc.assignedTeacher?.user?.name || '';
-            oldSessions = oldBatchDoc.numberOfSessions || 0;
-          }
-        } catch (e) {
-          console.warn('Failed to fetch old batch info for snapshot:', e);
-        }
+      let oldBatchDoc: any = null;
+      try {
+        oldBatchDoc = await Batch.findById(oldBatchId).populate('assignedTeacher', 'name email');
+      } catch (e) {
+        console.warn('Failed to fetch old batch info for snapshot:', e);
+      }
 
-        const prevLevel = student.currentLevel || student.level || extractLevel(oldBatchName, 'Level 1');
-
-        student.pastBatches.push({
-          batch: oldBatchId,
-          batchName: oldBatchName || (typeof student.batch === 'object' ? student.batch.name : undefined),
-          batchSubject: oldBatchSubject || (typeof student.batch === 'object' ? student.batch.subject : undefined),
-          level: prevLevel,
-          teacher: oldTeacherId,
-          teacherName: oldTeacherName || undefined,
-          numberOfClasses: oldSessions,
-          status: 'Completed',
-          leftAt: new Date(),
+      if (oldBatchDoc) {
+        oldBatchExists = true;
+        // Add to pastBatches before changing
+        if (!student.pastBatches) student.pastBatches = [];
+        const alreadyInPast = student.pastBatches.some((pb: any) => {
+          const pbId = pb.batch?._id ? pb.batch._id.toString() : pb.batch?.toString();
+          return pbId === oldBatchId;
         });
+        if (!alreadyInPast) {
+          const oldBatchName = oldBatchDoc.name || '';
+          const oldBatchSubject = oldBatchDoc.subject || '';
+          const oldTeacherId = oldBatchDoc.assignedTeacher?._id || oldBatchDoc.assignedTeacher;
+          const oldTeacherName = oldBatchDoc.assignedTeacher?.name || oldBatchDoc.assignedTeacher?.user?.name || '';
+          const oldSessions = oldBatchDoc.numberOfSessions || 0;
+          const prevLevel = student.currentLevel || student.level || extractLevel(oldBatchName, 'Level 1');
+
+          student.pastBatches.push({
+            batch: oldBatchId,
+            batchName: oldBatchName || (typeof student.batch === 'object' ? student.batch.name : undefined),
+            batchSubject: oldBatchSubject || (typeof student.batch === 'object' ? student.batch.subject : undefined),
+            level: prevLevel,
+            teacher: oldTeacherId,
+            teacherName: oldTeacherName || undefined,
+            numberOfClasses: oldSessions,
+            status: 'Completed',
+            leftAt: new Date(),
+          });
+        }
       }
     }
 
@@ -845,13 +843,16 @@ export const updateStudent = async (req: Request, res: Response): Promise<void> 
     const effectiveOldTutorId = currentTutorId || currentBatchTeacherId;
 
     let newTutorId = effectiveOldTutorId;
-    if (assignedTutor !== undefined) {
-      newTutorId = assignedTutor ? ((assignedTutor as any)._id ? (assignedTutor as any)._id.toString() : String(assignedTutor)) : '';
+    if (assignedTutor !== undefined && assignedTutor !== '') {
+      newTutorId = (assignedTutor as any)._id ? (assignedTutor as any)._id.toString() : String(assignedTutor);
       student.assignedTutor = newTutorId || undefined;
-    } else if (newBatchId && (!student.assignedTutor || newBatchId !== oldBatchId)) {
+    } else if (assignedTutor === '' || (newBatchId && (!student.assignedTutor || newBatchId !== oldBatchId))) {
       if (targetBatchDoc?.assignedTeacher) {
         newTutorId = currentBatchTeacherId;
         student.assignedTutor = newTutorId || undefined;
+      } else if (assignedTutor === '') {
+        newTutorId = '';
+        student.assignedTutor = undefined;
       }
     }
 
@@ -1006,9 +1007,11 @@ export const updateStudent = async (req: Request, res: Response): Promise<void> 
 
     // If batch changed or assigned, update counts and sync schedules
     if (oldBatchId && newBatchId && oldBatchId !== newBatchId) {
-      await Batch.findByIdAndUpdate(oldBatchId, { $inc: { studentsCount: -1 } });
+      if (oldBatchExists) {
+        await Batch.findByIdAndUpdate(oldBatchId, { $inc: { studentsCount: -1 } });
+      }
       await Batch.findByIdAndUpdate(newBatchId, { $inc: { studentsCount: 1 } });
-      await syncStudentBatchSchedules(student._id.toString(), newBatchId, oldBatchId);
+      await syncStudentBatchSchedules(student._id.toString(), newBatchId, oldBatchExists ? oldBatchId : undefined);
     } else if (!oldBatchId && newBatchId) {
       await Batch.findByIdAndUpdate(newBatchId, { $inc: { studentsCount: 1 } });
       await syncStudentBatchSchedules(student._id.toString(), newBatchId);
@@ -1018,6 +1021,8 @@ export const updateStudent = async (req: Request, res: Response): Promise<void> 
 
     serverCache.clearPattern('students_');
     serverCache.clearPattern('batches_');
+    serverCache.clearPattern('stats_');
+    deleteDiskCache('students_all');
 
     await student.populate('batch', 'name subject status assignedTeacher numberOfSessions');
     await student.populate('pastBatches.batch', 'name subject status assignedTeacher numberOfSessions');
