@@ -156,6 +156,107 @@ type DemoSessionForm = {
   students?: DemoStudentItem[];
 };
 
+const DEMO_TOPICS = [
+  "AI Coding",
+  "Robotics",
+  "EarlyLogic",
+  "Scratch",
+  "Python",
+  "Mobile App",
+] as const;
+
+function matchesDemoTopicFilter(subject: string | undefined, selectedTopic: string): boolean {
+  if (!selectedTopic) return true;
+  const norm = (subject || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!norm) return false;
+
+  switch (selectedTopic) {
+    case "AI Coding":
+      return (
+        norm.includes("ai coding") ||
+        norm.includes("ai & ml") ||
+        norm.includes("+ai") ||
+        norm.includes("+ ai") ||
+        norm.includes("plus ai") ||
+        norm.includes("and ai") ||
+        norm.includes("advanced ai") ||
+        /\bai\b/.test(norm)
+      );
+    case "Robotics":
+      return norm.includes("robotic");
+    case "EarlyLogic":
+      return (
+        norm.includes("earlylogic") ||
+        norm.includes("early logic") ||
+        norm.includes("scratch jr") ||
+        norm.includes("scratchjr") ||
+        norm.includes("scratch junior") ||
+        norm.includes("svratch jr")
+      );
+    case "Scratch": {
+      const hasScratch =
+        norm.includes("scratch") ||
+        norm.includes("scratach") ||
+        norm.includes("scratrch") ||
+        norm.includes("scracth") ||
+        norm.includes("sratch");
+      if (!hasScratch) return false;
+      const isJrOnly =
+        (norm.includes("scratch jr") ||
+          norm.includes("scratchjr") ||
+          norm.includes("scratch junior") ||
+          norm.includes("svratch jr")) &&
+        !/\+\s*scratch\b/.test(norm);
+      return !isJrOnly;
+    }
+    case "Python":
+      return norm.includes("python");
+    case "Mobile App":
+      return (
+        norm.includes("mobile app") ||
+        norm.includes("app dev") ||
+        norm.includes("app development") ||
+        norm.includes("flutter")
+      );
+    default:
+      return norm.includes(selectedTopic.toLowerCase());
+  }
+}
+
+function DemoTopicSelect({
+  value,
+  onChange,
+  placeholder,
+  required = false,
+}: {
+  value: string;
+  onChange: (topic: string) => void;
+  placeholder: string;
+  required?: boolean;
+}) {
+  const hasCustomExisting = Boolean(
+    value && !DEMO_TOPICS.some((topic) => topic === value)
+  );
+  return (
+    <select
+      required={required}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className="w-full bg-neutral-800 border border-neutral-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500 transition-colors"
+    >
+      <option value="">{placeholder}</option>
+      {hasCustomExisting && (
+        <option value={value}>{value}</option>
+      )}
+      {DEMO_TOPICS.map((topic) => (
+        <option key={topic} value={topic}>
+          {topic}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 const emptyForm = (): DemoSessionForm => ({
   teacher: "",
   studentName: "",
@@ -216,6 +317,7 @@ export default function DemoSessionsPage() {
   const [filterStatus, setFilterStatus] = useState<string>("");
   const [filterAdmissionStatus, setFilterAdmissionStatus] = useState<string>("");
   const [filterSalesPerson, setFilterSalesPerson] = useState<string>("");
+  const [filterSubject, setFilterSubject] = useState<string>("");
   const [filterDate, setFilterDate] = useState<string>("All");
   const [filterDay, setFilterDay] = useState<string>("All");
   const [filterStartDate, setFilterStartDate] = useState<string>("");
@@ -577,8 +679,20 @@ export default function DemoSessionsPage() {
         if (field === "studentName") patch.studentName = value;
         if (field === "studentEmail") patch.studentEmail = value;
         if (field === "age") patch.age = value;
+        if (field === "subject" && currentStudents.length === 1) patch.subject = value;
       }
       return { ...prev, ...patch };
+    });
+  };
+
+  const handleSubjectChange = (value: string) => {
+    setForm((prev) => {
+      const currentStudents = prev.students || [];
+      if (currentStudents.length === 1) {
+        const updatedStudents = [{ ...currentStudents[0], subject: value }];
+        return { ...prev, subject: value, students: updatedStudents };
+      }
+      return { ...prev, subject: value };
     });
   };
 
@@ -939,6 +1053,11 @@ export default function DemoSessionsPage() {
       }
     }
 
+    // Subject / Topic filter
+    if (filterSubject && !matchesDemoTopicFilter(d.subject, filterSubject)) {
+      return false;
+    }
+
     // Sales Exec / Sales Person filter
     if (filterSalesPerson) {
       const target = filterSalesPerson.toLowerCase();
@@ -1082,8 +1201,9 @@ export default function DemoSessionsPage() {
     if (filterSalesPerson) count++;
     if (filterStatus) count++;
     if (filterAdmissionStatus) count++;
+    if (filterSubject) count++;
     return count;
-  }, [filterDate, filterDay, filterStartDate, filterEndDate, filterTeacher, filterSalesPerson, filterStatus, filterAdmissionStatus]);
+  }, [filterDate, filterDay, filterStartDate, filterEndDate, filterTeacher, filterSalesPerson, filterStatus, filterAdmissionStatus, filterSubject]);
 
   const hasActiveFilters = activeFilterCount > 0;
 
@@ -1092,6 +1212,7 @@ export default function DemoSessionsPage() {
     setFilterStatus("");
     setFilterAdmissionStatus("");
     setFilterSalesPerson("");
+    setFilterSubject("");
     setFilterDate("All");
     setFilterDay("All");
     setFilterStartDate("");
@@ -1356,6 +1477,24 @@ export default function DemoSessionsPage() {
                   <option value="Yes">Yes</option>
                   <option value="Teacher is not confirmed">Teacher is not confirmed</option>
                   <option value="No">No</option>
+                </select>
+              </div>
+
+              {/* Subject / Topic */}
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-neutral-400 block">Subject / Topic</label>
+                <select
+                  value={filterSubject}
+                  onChange={(e) => setFilterSubject(e.target.value)}
+                  className={`w-full h-10 bg-neutral-800 border rounded-xl px-3 py-2 text-xs sm:text-sm text-white outline-none transition-all cursor-pointer truncate ${filterSubject ? "border-amber-500/50 bg-amber-500/5" : "border-neutral-700 focus:border-amber-500"
+                    }`}
+                >
+                  <option value="">All Topics</option>
+                  {DEMO_TOPICS.map((topic) => (
+                    <option key={topic} value={topic}>
+                      {topic}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
@@ -2352,12 +2491,10 @@ export default function DemoSessionsPage() {
                                   <span>Subject / Topic</span>
                                   <span className="text-[9px] text-neutral-500 font-normal">Optional</span>
                                 </label>
-                                <input
-                                  type="text"
-                                  placeholder={form.subject || "e.g. Scratch / Python"}
+                                <DemoTopicSelect
                                   value={student.subject || ""}
-                                  onChange={(e) => handleUpdateStudent(idx, "subject", e.target.value)}
-                                  className="w-full bg-neutral-800 border border-neutral-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500 transition-colors"
+                                  onChange={(topic) => handleUpdateStudent(idx, "subject", topic)}
+                                  placeholder={form.subject ? `Same as Demo (${form.subject})` : "Select Subject / Topic..."}
                                 />
                               </div>
                             </div>
@@ -2445,13 +2582,11 @@ export default function DemoSessionsPage() {
                     {/* Subject */}
                     <div className="space-y-1.5">
                       <label className="text-xs font-semibold text-neutral-400">Subject / Topic</label>
-                      <input
-                        type="text"
+                      <DemoTopicSelect
                         required={form.status !== "Cancelled"}
-                        placeholder="e.g. Demo Class - Web Dev Basics"
                         value={form.subject}
-                        onChange={(e) => setForm({ ...form, subject: e.target.value })}
-                        className="w-full bg-neutral-800 border border-neutral-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500 transition-colors"
+                        onChange={handleSubjectChange}
+                        placeholder="Select Subject / Topic..."
                       />
                     </div>
 
