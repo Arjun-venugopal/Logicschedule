@@ -12,7 +12,7 @@ import {
   getConfig,
   updateConfig,
 } from '../controllers/paymentController';
-import { protect, admin, authorizeRoles } from '../middleware/authMiddleware';
+import { protect, admin } from '../middleware/authMiddleware';
 
 const router = express.Router();
 
@@ -35,8 +35,8 @@ const requirePaymentAccess = (accessType: 'read' | 'write') => {
   };
 };
 
-// Notification endpoint (restricted to authorized non-teacher staff)
-router.get('/notifications', protect, authorizeRoles('Admin', 'Super Admin', 'Sub Admin', 'Sales Person'), requirePaymentAccess('read'), getPaymentNotifications);
+// Notification endpoint (restricted strictly to Admin / Super Admin)
+router.get('/notifications', protect, admin, getPaymentNotifications);
 
 // Rules configuration
 router.get('/config', protect, requirePaymentAccess('read'), getConfig);
