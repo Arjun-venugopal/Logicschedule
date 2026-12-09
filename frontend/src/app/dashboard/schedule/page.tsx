@@ -153,6 +153,7 @@ export default function SchedulePage() {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [form, setForm] = useState<ScheduleEntry>(emptyForm());
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [initialEditTiming, setInitialEditTiming] = useState<{ startTime: string; endTime: string } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [filterTeacher, setFilterTeacher] = useState<string>("");
   const [filterBatch, setFilterBatch] = useState<string>("");
@@ -234,6 +235,8 @@ export default function SchedulePage() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["schedules"] });
       queryClient.invalidateQueries({ queryKey: ["batches"] });
+      queryClient.invalidateQueries({ queryKey: ["batch-analytics"] });
+      queryClient.invalidateQueries({ queryKey: ["student-schedules"] });
       queryClient.invalidateQueries({ queryKey: ["all-completed-schedules"] });
       queryClient.invalidateQueries({ queryKey: ["my-performance"] });
       queryClient.invalidateQueries({ queryKey: ["teacher-performance"] });
@@ -311,6 +314,7 @@ export default function SchedulePage() {
       nextExtraClassDate: s.nextExtraClassDate ? (typeof s.nextExtraClassDate === "string" ? s.nextExtraClassDate.split("T")[0] : "") : "",
       syncBatchTiming: true,
     });
+    setInitialEditTiming({ startTime: s.startTime || "09:00", endTime: s.endTime || "10:00" });
     setEditingId(s._id);
     setModal({ open: true, mode: "edit" });
   };
@@ -318,11 +322,12 @@ export default function SchedulePage() {
   const closeModal = () => {
     setModal(null);
     setForm(emptyForm());
+    setInitialEditTiming(null);
     setEditingId(null);
     setFormError(null);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const todayStr = format(new Date(), "yyyy-MM-dd");
     const formDateStr = form.date ? form.date.split("T")[0] : "";
@@ -369,27 +374,34 @@ export default function SchedulePage() {
         const notesSuffix = `Rescheduled to ${format(parseISO(effectiveForm.rescheduleDate), "MMM d, yyyy")} ${effectiveForm.rescheduleStartTime}-${effectiveForm.rescheduleEndTime}.${effectiveForm.cancellationReason ? ` Reason: ${effectiveForm.cancellationReason}` : ''}`;
         const updateData = {
           ...effectiveForm,
+          syncBatchTiming: false,
           rescheduleDate: effectiveForm.rescheduleDate,
           rescheduleStartTime: effectiveForm.rescheduleStartTime,
           rescheduleEndTime: effectiveForm.rescheduleEndTime,
           notes: effectiveForm.notes ? `${notesSuffix}\n\n${effectiveForm.notes}` : notesSuffix,
           attendance: []
         };
-        updateSchedule.mutate({ id: editingId, data: updateData });
+        try {
+          await updateSchedule.mutateAsync({ id: editingId, data: updateData });
 
-        const newClass: ScheduleEntry = {
-          ...emptyForm(),
-          teacher: effectiveForm.teacher,
-          batch: effectiveForm.batch,
-          date: effectiveForm.rescheduleDate,
-          startTime: effectiveForm.rescheduleStartTime,
-          endTime: effectiveForm.rescheduleEndTime,
-          status: "Scheduled",
-          subject: effectiveForm.subject,
-          notes: "Rescheduled from " + (effectiveForm.date ? format(parseISO(effectiveForm.date), "MMM d, yyyy") : "previous date"),
-          attendance: []
-        };
-        createSchedule.mutate(newClass);
+          const newClass: ScheduleEntry = {
+            ...emptyForm(),
+            teacher: effectiveForm.teacher,
+            batch: effectiveForm.batch,
+            date: effectiveForm.rescheduleDate,
+            startTime: effectiveForm.rescheduleStartTime,
+            endTime: effectiveForm.rescheduleEndTime,
+            status: "Scheduled",
+            meetingLink: effectiveForm.meetingLink || "",
+            isExtraClass: Boolean(effectiveForm.isExtraClass),
+            subject: effectiveForm.subject,
+            notes: "Rescheduled from " + (effectiveForm.date ? format(parseISO(effectiveForm.date), "MMM d, yyyy") : "previous date"),
+            attendance: []
+          };
+          await createSchedule.mutateAsync(newClass);
+        } catch {
+          // Handled cleanly via mutation error banner
+        }
       } else if (effectiveForm.status === "Completed") {
         const resolvedAttendance = activeStudents.length > 0
           ? activeStudents.map((st: any) => {
@@ -1166,7 +1178,11 @@ export default function SchedulePage() {
                           />
                         </div>
 
-                        {modal.mode === "edit" && Boolean(form.batch) && !isTeacher && (
+                        {modal.mode === "edit" &&
+                          Boolean(form.batch) &&
+                          !isTeacher &&
+                          initialEditTiming &&
+                          (form.startTime !== initialEditTiming.startTime || form.endTime !== initialEditTiming.endTime) && (
                           <div className="sm:col-span-3 mt-1 p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl flex items-start gap-2.5">
                             <input
                               type="checkbox"

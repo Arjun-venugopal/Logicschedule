@@ -11,7 +11,7 @@ import DemoSession from '../models/DemoSession';
 import { calculateDueAfterClasses, calculatePaymentStatus } from '../utils/paymentRules';
 import { AuthRequest } from '../middleware/authMiddleware';
 import { serverCache, deleteDiskCache } from '../utils/cache';
-import { generateSchedulesForBatch, generateRestartedSchedulesForBatch, normalizeDateOnlyToUtc, computeEndTime, getSlotTimingForDay, DAY_INDEX } from './batchController';
+import { generateSchedulesForBatch, generateRestartedSchedulesForBatch, normalizeDateOnlyToUtc, computeEndTime, getSlotTimingForDay, DAY_INDEX, syncBatchTeacherAndCalendar } from './batchController';
 import { getKolkataNow, checkTeacherConflict, checkIntervalConflict } from '../utils/scheduleHelper';
 import RecycleBin from '../models/RecycleBin';
 
@@ -892,12 +892,38 @@ export const updateStudent = async (req: Request, res: Response): Promise<void> 
           });
         }
 
-        // 2. Transfer all upcoming and pending classes to the new teacher while preserving completed classes
-        if (targetBatchId) {
+        // 2. Update target batch assignedTeacher if single-student / active-only / matching old teacher, then sync full calendar & conflicts
+        if (targetBatchDoc) {
+          const activeBatchPeers = await Student.find({
+            batch: targetBatchId,
+            _id: { $ne: student._id },
+            status: { $nin: ['Dropped', 'Paused'] },
+          }).select('_id');
+
+          const isSingleStudentBatch =
+            activeBatchPeers.length === 0 ||
+            (targetBatchDoc.name && targetBatchDoc.name.includes('1:1')) ||
+            (targetBatchDoc.studentsCount !== undefined && Number(targetBatchDoc.studentsCount) <= 1) ||
+            !currentBatchTeacherId ||
+            currentBatchTeacherId === effectiveOldTutorId;
+
+          if (isSingleStudentBatch && currentBatchTeacherId !== newTutorId) {
+            targetBatchDoc.assignedTeacher = newTutorId;
+            await targetBatchDoc.save();
+          }
+
+          await syncBatchTeacherAndCalendar({
+            batch: targetBatchDoc,
+            newTeacherId: newTutorId,
+            oldTeacherId: effectiveOldTutorId,
+            oldTeacherName,
+            ensureGenerated: true,
+          });
+        } else if (targetBatchId) {
+          // Fallback if batch doc missing
           const allStudentSchedules = await Schedule.find({ batch: targetBatchId });
           for (const s of allStudentSchedules) {
             if (s.status === 'Completed') {
-              // Strictly preserve historical teacher assignments on completed classes
               let mod = false;
               if (!s.completedBy) {
                 s.completedBy = s.replacementTeacher || s.teacher || effectiveOldTutorId;
@@ -908,30 +934,13 @@ export const updateStudent = async (req: Request, res: Response): Promise<void> 
                 mod = true;
               }
               if (mod) await s.save();
-            } else if (s.status === 'Scheduled') {
-              // Assign upcoming/pending classes to new teacher
-              if (s.teacher?.toString() !== newTutorId) {
-                s.teacher = newTutorId;
-                if (s.replacementTeacher?.toString() === effectiveOldTutorId) {
-                  s.replacementTeacher = undefined;
-                }
-                await s.save();
+            } else if (s.status === 'Scheduled' && s.teacher?.toString() !== newTutorId) {
+              s.teacher = newTutorId;
+              if (s.replacementTeacher?.toString() === effectiveOldTutorId) {
+                s.replacementTeacher = undefined;
               }
+              await s.save();
             }
-          }
-        }
-
-        // 3. Update target batch assignedTeacher if it's a 1:1 batch or assigned to old teacher
-        if (targetBatchDoc) {
-          const isSingleStudentBatch =
-            (targetBatchDoc.name && targetBatchDoc.name.includes('1:1')) ||
-            (targetBatchDoc.studentsCount !== undefined && Number(targetBatchDoc.studentsCount) <= 1) ||
-            !currentBatchTeacherId ||
-            currentBatchTeacherId === effectiveOldTutorId;
-
-          if (isSingleStudentBatch && currentBatchTeacherId !== newTutorId) {
-            targetBatchDoc.assignedTeacher = newTutorId;
-            await targetBatchDoc.save();
           }
         }
 
@@ -2581,7 +2590,7 @@ export const updateStudentRestartDetails = async (req: AuthRequest, res: Respons
       const lockedFutureOrCompletedTimes = new Set<number>();
       const preservedScheduledCount = existingBatchSchedules.filter((s: any) => {
         if (s.isArchived || s.status !== 'Scheduled' || s.isExtraClass) return false;
-        const hasAtt = Array.isArray(s.attendance) && s.attendance.some((a: any) => a.isPresent !== undefined);
+        const hasAtt = Array.isArray(s.attendance) && s.attendance.some((a: any) => Boolean(a.isPresent));
         if (hasAtt) {
           const dt = normalizeDateOnlyToUtc(s.date)?.getTime();
           if (dt) lockedFutureOrCompletedTimes.add(dt);
@@ -2614,7 +2623,7 @@ export const updateStudentRestartDetails = async (req: AuthRequest, res: Respons
 
       const regularEditableScheduled = existingBatchSchedules.filter((s: any) => {
         if (s.isArchived || s.status !== 'Scheduled' || s.isExtraClass) return false;
-        const hasAtt = Array.isArray(s.attendance) && s.attendance.some((a: any) => a.isPresent !== undefined);
+        const hasAtt = Array.isArray(s.attendance) && s.attendance.some((a: any) => Boolean(a.isPresent));
         return !hasAtt;
       });
 

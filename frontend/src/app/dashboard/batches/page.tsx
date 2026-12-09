@@ -184,6 +184,19 @@ export default function BatchesPage() {
     return batches.find((b: any) => b._id === editingId) || null;
   }, [editingId, batches]);
 
+  const selectedTeacherName = useMemo(() => {
+    if (!form.assignedTeacher) return "Unassigned";
+    const found = teachers.find((t: any) => t._id === form.assignedTeacher);
+    return found?.name || "Assigned Teacher";
+  }, [teachers, form.assignedTeacher]);
+
+  const initialBatchTeacherId = editingBatch
+    ? (editingBatch.assignedTeacher?._id || editingBatch.assignedTeacher || "")
+    : "";
+  const isTeacherChangedInEdit = Boolean(
+    editingId && form.assignedTeacher !== initialBatchTeacherId
+  );
+
   const hasEditedScheduleFields = useMemo(() => {
     if (!editingId || !initialScheduleSignature) return true;
     return getScheduleSignature(form) !== initialScheduleSignature;
@@ -221,6 +234,11 @@ export default function BatchesPage() {
   // display the actual active database schedules (so restarts, extra classes, & progress corrections match 1:1).
   // As soon as any date/day/time/session field is edited, show the live recalculated preview.
   const displayedSchedulePreview: SchedulePreviewItem[] = useMemo(() => {
+    const initialTeacherDisplay =
+      editingBatch?.assignedTeacher?.name ||
+      teachers.find((t: any) => t._id === initialBatchTeacherId)?.name ||
+      "Assigned Teacher";
+
     if (editingId && !hasEditedScheduleFields && Array.isArray(editingBatchAnalytics?.schedules)) {
       const visibleDb = editingBatchAnalytics.schedules
         .filter((s: any) => s.status === "Completed" || (!s.isArchived && s.status === "Scheduled"))
@@ -241,6 +259,16 @@ export default function BatchesPage() {
           const dayOfWeek = !isNaN(dateUtc.getTime()) ? dayNames[dateUtc.getUTCDay()] : "";
           const startTime = s.startTime || form.startTime || "09:00";
           const endTime = s.endTime || computeEndTime(startTime, 60);
+          const isCompleted = s.status === "Completed";
+          const completedTeacher =
+            s.completedByName ||
+            s.completedBy?.name ||
+            s.teacher?.name ||
+            initialTeacherDisplay;
+          const upcomingTeacher = isTeacherChangedInEdit
+            ? selectedTeacherName
+            : (s.teacher?.name || selectedTeacherName);
+
           return {
             classNumber: s.sessionNumber || (fallbackOffset + idx + 1),
             dateStr,
@@ -249,15 +277,33 @@ export default function BatchesPage() {
             startTime,
             endTime,
             formattedTime: `${formatTime12h(startTime)} – ${formatTime12h(endTime)}`,
-            status: s.status === "Completed" ? "Completed" : "Scheduled",
+            status: isCompleted ? "Completed" : "Scheduled",
+            teacherName: isCompleted ? completedTeacher : upcomingTeacher,
             isToday: dateStr === kolkata.todayStr,
             isPast: dateStr < kolkata.todayStr,
           };
         });
       }
     }
-    return progressCalculation.schedulePreview;
-  }, [editingId, hasEditedScheduleFields, editingBatchAnalytics, editingBatch, form.startTime, progressCalculation.schedulePreview]);
+    return progressCalculation.schedulePreview.map((item) => ({
+      ...item,
+      teacherName:
+        item.status === "Completed"
+          ? (editingId ? initialTeacherDisplay : selectedTeacherName)
+          : selectedTeacherName,
+    }));
+  }, [
+    editingId,
+    hasEditedScheduleFields,
+    editingBatchAnalytics,
+    editingBatch,
+    teachers,
+    initialBatchTeacherId,
+    isTeacherChangedInEdit,
+    selectedTeacherName,
+    form.startTime,
+    progressCalculation.schedulePreview,
+  ]);
 
   const validateAndPreparePayload = (data: BatchForm) => {
     if (!data.name || !data.name.trim()) {
@@ -1147,6 +1193,11 @@ export default function BatchesPage() {
                       <option key={t._id} value={t._id}>{t.name}</option>
                     ))}
                   </select>
+                  {isTeacherChangedInEdit && (
+                    <div className="mt-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200 leading-relaxed">
+                      <strong>Teacher Change Calendar Sync:</strong> Previously completed classes stay credited to their original conductor; all upcoming calendar classes will automatically assign to <strong className="text-white">{selectedTeacherName}</strong> (and missing sessions/conflicts sync automatically).
+                    </div>
+                  )}
                 </div>
 
                 {/* Start Date & Total Classes */}
@@ -1658,7 +1709,12 @@ export default function BatchesPage() {
                               )}
                             </div>
 
-                            <div className="flex items-center gap-2 shrink-0">
+                            <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+                              {item.teacherName && (
+                                <span className="text-[10px] px-2 py-0.5 rounded-md bg-neutral-900/90 border border-neutral-700/80 text-neutral-300 font-medium max-w-[115px] truncate">
+                                  {item.teacherName}
+                                </span>
+                              )}
                               <span className="text-[11px] text-neutral-400 font-medium">
                                 {item.formattedTime}
                               </span>

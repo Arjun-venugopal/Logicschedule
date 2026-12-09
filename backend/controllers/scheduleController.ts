@@ -414,12 +414,9 @@ export const updateSchedule = async (req: any, res: Response): Promise<void> => 
         if (req.body.nextExtraClassEndTime !== undefined) (schedule as any).nextExtraClassEndTime = req.body.nextExtraClassEndTime;
         if (req.body.nextExtraClassDate !== undefined) (schedule as any).nextExtraClassDate = req.body.nextExtraClassDate;
 
-        // Synchronize batch timing & upcoming sessions when class timing is adjusted
+        // Synchronize batch timing & upcoming sessions ONLY when class timing actually changed
         const timeChanged = (req.body.startTime && req.body.startTime !== prevStartTime) || (req.body.endTime && req.body.endTime !== prevEndTime);
-        const shouldSyncBatchTiming = Boolean(schedule.batch) && (
-          req.body.syncBatchTiming === true ||
-          (req.body.syncBatchTiming !== false && timeChanged)
-        );
+        const shouldSyncBatchTiming = Boolean(schedule.batch) && timeChanged && req.body.syncBatchTiming !== false;
 
         if (shouldSyncBatchTiming) {
           try {
@@ -447,7 +444,7 @@ export const updateSchedule = async (req: any, res: Response): Promise<void> => 
                 const bsDateStr = normalizeDateOnlyToUtc(bs.date)?.toISOString().split('T')[0];
                 // Requirement 6: Do not change past attendance records or completed class history
                 if (!bsDateStr || bsDateStr < kolkata.todayStr) continue;
-                if (Array.isArray(bs.attendance) && bs.attendance.some((a: { isPresent: undefined; }) => a.isPresent !== undefined)) continue;
+                if (Array.isArray(bs.attendance) && bs.attendance.some((a: any) => Boolean(a.isPresent))) continue;
 
                 const slotTiming = getSlotTimingForDay(batch, bs.date);
                 bs.startTime = slotTiming.startTime;

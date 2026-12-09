@@ -274,6 +274,7 @@ export function StudentDetailsModal({
       queryClient.invalidateQueries({ queryKey: ["student-schedules", studentId] });
       queryClient.invalidateQueries({ queryKey: ["students-all"] });
       queryClient.invalidateQueries({ queryKey: ["batches"] });
+      queryClient.invalidateQueries({ queryKey: ["batch-analytics"] });
       queryClient.invalidateQueries({ queryKey: ["schedules"] });
       queryClient.invalidateQueries({ queryKey: ["payments"] });
       queryClient.invalidateQueries({ queryKey: ["demo-sessions"] });
@@ -320,6 +321,7 @@ export function StudentDetailsModal({
       queryClient.invalidateQueries({ queryKey: ["students-all"] });
       queryClient.invalidateQueries({ queryKey: ["schedules"] });
       queryClient.invalidateQueries({ queryKey: ["batches"] });
+      queryClient.invalidateQueries({ queryKey: ["batch-analytics"] });
       queryClient.invalidateQueries({ queryKey: ["teacher-timings"] });
     },
   });
@@ -431,6 +433,7 @@ export function StudentDetailsModal({
       queryClient.invalidateQueries({ queryKey: ["students-all"] });
       queryClient.invalidateQueries({ queryKey: ["schedules"] });
       queryClient.invalidateQueries({ queryKey: ["batches"] });
+      queryClient.invalidateQueries({ queryKey: ["batch-analytics"] });
       queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
       queryClient.invalidateQueries({ queryKey: ["teacher-timings"] });
       queryClient.invalidateQueries({ queryKey: ["teacher-today-schedules"] });
@@ -459,6 +462,7 @@ export function StudentDetailsModal({
       queryClient.invalidateQueries({ queryKey: ["student-schedules", studentId] });
       queryClient.invalidateQueries({ queryKey: ["schedules"] });
       queryClient.invalidateQueries({ queryKey: ["batches"] });
+      queryClient.invalidateQueries({ queryKey: ["batch-analytics"] });
       queryClient.invalidateQueries({ queryKey: ["students-all"] });
       setShowEditProgressModal(false);
       setSuccessToastMessage("Class progress and schedule updated successfully!");
@@ -477,6 +481,7 @@ export function StudentDetailsModal({
       queryClient.invalidateQueries({ queryKey: ["student-schedules", studentId] });
       queryClient.invalidateQueries({ queryKey: ["students-all"] });
       queryClient.invalidateQueries({ queryKey: ["batches"] });
+      queryClient.invalidateQueries({ queryKey: ["batch-analytics"] });
       queryClient.invalidateQueries({ queryKey: ["schedules"] });
       setShowChangeBatchModal(false);
       setChangeBatchError("");

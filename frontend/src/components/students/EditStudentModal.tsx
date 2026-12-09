@@ -289,6 +289,7 @@ export function EditStudentModal({ student, onClose, onSuccess }: EditStudentMod
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["students-all"] });
       queryClient.invalidateQueries({ queryKey: ["batches"] });
+      queryClient.invalidateQueries({ queryKey: ["batch-analytics"] });
       queryClient.invalidateQueries({ queryKey: ["schedules"] });
       queryClient.invalidateQueries({ queryKey: ["teacher-timings"] });
       queryClient.invalidateQueries({ queryKey: ["student"] });
@@ -307,6 +308,7 @@ export function EditStudentModal({ student, onClose, onSuccess }: EditStudentMod
       queryClient.invalidateQueries({ queryKey: ["student"] });
       queryClient.invalidateQueries({ queryKey: ["student-schedules"] });
       queryClient.invalidateQueries({ queryKey: ["batches"] });
+      queryClient.invalidateQueries({ queryKey: ["batch-analytics"] });
       queryClient.invalidateQueries({ queryKey: ["schedules"] });
       queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
       queryClient.invalidateQueries({ queryKey: ["teacher-timings"] });
@@ -365,6 +367,7 @@ export function EditStudentModal({ student, onClose, onSuccess }: EditStudentMod
       const res = await api.post("/batches", payload);
       const createdBatch = res.data;
       queryClient.invalidateQueries({ queryKey: ["batches"] });
+      queryClient.invalidateQueries({ queryKey: ["batch-analytics"] });
       queryClient.invalidateQueries({ queryKey: ["schedules"] });
 
       return createdBatch._id;

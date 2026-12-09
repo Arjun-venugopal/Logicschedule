@@ -189,7 +189,8 @@ export async function generateSchedulesForBatch(
   const maxScanDays = 400;
 
   while (forwardDaysScanned < maxScanDays) {
-    if (targetSessions > 0 && (existingCompletedCount + completedCreated + scheduledCount) >= targetSessions) {
+    const effectiveCompletedBase = Math.max(preCompletedClasses, existingCompletedCount + completedCreated);
+    if (targetSessions > 0 && (effectiveCompletedBase + scheduledCount) >= targetSessions) {
       break;
     }
     if (targetSessions === 0 && forwardDaysScanned >= 180) {
@@ -257,7 +258,8 @@ export async function generateSchedulesForBatch(
           teacherSlotsByDate.set(dateKey, daySlots);
           completedCreated++;
         } else {
-          const sessionNum = existingCompletedCount + completedCreated + scheduledCount + 1;
+          const effectiveCompletedBase = Math.max(preCompletedClasses, existingCompletedCount + completedCreated);
+          const sessionNum = effectiveCompletedBase + scheduledCount + 1;
           const newSlot = {
             _id: `sched_${_id}_${dateKey}_${(slotTiming.startTime || '09:00').replace(':', '')}`,
             teacher: teacherId || undefined,
@@ -770,6 +772,146 @@ export const createBatch = async (req: Request, res: Response): Promise<void> =>
 // @desc    Update a batch + regenerate schedules if dates/days/timing/teacher changed
 // @route   PUT /batches/:id
 // @access  Private/Admin
+export const AUTO_COMPLETED_NOTE = 'Auto-generated as Completed (Classes Already Completed)';
+
+/**
+ * Synchronizes completed conductors, missing completed/upcoming calendar sessions,
+ * and teacher conflict indicators whenever a batch or 1:1 student's teacher changes.
+ */
+export async function syncBatchTeacherAndCalendar(params: {
+  batch: any;
+  newTeacherId: string;
+  oldTeacherId?: string;
+  oldTeacherName?: string;
+  ensureGenerated?: boolean;
+}): Promise<void> {
+  const { batch, newTeacherId, oldTeacherId = '', oldTeacherName = '', ensureGenerated = true } = params;
+  if (!batch?._id) return;
+
+  const existingAll = await Schedule.find({ batch: batch._id });
+  const kolkata = getKolkataNow();
+
+  // 1. Preserve completed classes with historical teacher attribution
+  const dirtyCompleted: any[] = [];
+  for (const cs of existingAll) {
+    if (cs.status !== 'Completed') continue;
+    let mod = false;
+    if (!cs.completedBy) {
+      cs.completedBy = cs.replacementTeacher || cs.teacher || oldTeacherId || newTeacherId || undefined;
+      mod = true;
+    }
+    if (!cs.completedByName) {
+      cs.completedByName = oldTeacherName || cs.teacher?.name || 'Teacher';
+      mod = true;
+    }
+    if (mod) dirtyCompleted.push(cs);
+  }
+  const CHUNK_SIZE = 10;
+  for (let i = 0; i < dirtyCompleted.length; i += CHUNK_SIZE) {
+    await Promise.all(dirtyCompleted.slice(i, i + CHUNK_SIZE).map((s: any) => s.save()));
+  }
+
+  // 2. Ensure all completed & upcoming calendar slots are populated if batch schedule config is complete
+  const hasTiming =
+    (batch.timing?.startTime && batch.timing?.endTime) ||
+    (batch.dayTimings && typeof batch.dayTimings === 'object' && Object.keys(batch.dayTimings).length > 0) ||
+    batch.timing?.startTime;
+  const canGenerateSchedules =
+    ensureGenerated &&
+    !['Paused', 'Dropped', 'Cancelled', 'Archived'].includes(batch.status) &&
+    Boolean(batch.startDate && batch.days?.length && hasTiming);
+
+  if (canGenerateSchedules) {
+    const existingCompletedCount = existingAll.filter((s: any) => s.status === 'Completed').length;
+    const existingUpcomingCount = existingAll.filter((s: any) => {
+      if (s.isArchived || s.status !== 'Scheduled') return false;
+      const dStr = normalizeDateOnlyToUtc(s.date)?.toISOString().split('T')[0];
+      return Boolean(dStr && dStr >= kolkata.todayStr);
+    }).length;
+
+    const totalSessions = batch.numberOfSessions && Number(batch.numberOfSessions) > 0 ? Number(batch.numberOfSessions) : 0;
+    const preCompleted = Math.max(0, Number(batch.preCompletedClasses) || 0);
+    const isRestartedBatch = Boolean(batch.isRestarted || batch.restartedFromBatch || batch.lastRestartDate);
+
+    const needsGeneration =
+      existingUpcomingCount === 0 ||
+      existingCompletedCount < preCompleted ||
+      (totalSessions > 0 && Math.max(existingCompletedCount, preCompleted) + existingUpcomingCount < totalSessions);
+
+    if (needsGeneration) {
+      if (isRestartedBatch) {
+        const isGroupContinuation = Boolean(batch.restartedFromBatch);
+        const effectiveCompleted = isGroupContinuation
+          ? Math.max(preCompleted, (Number(batch.preRestartCompletedClasses) || 0) + existingCompletedCount)
+          : Math.max(preCompleted, existingCompletedCount);
+        await generateRestartedSchedulesForBatch({
+          batch,
+          restartDateUtc: normalizeDateOnlyToUtc(batch.lastRestartDate || batch.startDate) || new Date(),
+          completedCount: effectiveCompleted,
+          totalSessions: totalSessions || 15,
+          studentId: '',
+        });
+      } else {
+        await generateSchedulesForBatch(batch, preCompleted);
+      }
+    }
+  }
+
+  // 3. Reassign all non-completed Scheduled slots to newTeacherId and recalculate conflicts in O(N)
+  const refreshedScheds = await Schedule.find({ batch: batch._id });
+  const targetTeacher = newTeacherId || undefined;
+  const teacherSlotsByDate = new Map<string, any[]>();
+
+  if (targetTeacher) {
+    const [tSchedsRaw, tDemos] = await Promise.all([
+      Schedule.find({ teacher: targetTeacher, status: { $nin: ['Cancelled', 'Archived', 'Paused'] } }).select('date startTime endTime batch _id isArchived'),
+      DemoSession.find({ teacher: targetTeacher, status: { $ne: 'Cancelled' } }).select('date startTime endTime'),
+    ]);
+    const tScheds = tSchedsRaw.filter((s: any) => !s.isArchived);
+    for (const item of [...tScheds, ...tDemos]) {
+      if (!item.date || !item.startTime || !item.endTime) continue;
+      const dStr = normalizeDateOnlyToUtc(item.date)?.toISOString().split('T')[0];
+      if (!dStr) continue;
+      const list = teacherSlotsByDate.get(dStr) || [];
+      list.push(item);
+      teacherSlotsByDate.set(dStr, list);
+    }
+  }
+
+  const dirtyUpcoming: any[] = [];
+  for (const fs of refreshedScheds) {
+    if (fs.isArchived || fs.status !== 'Scheduled') continue;
+    const currTeacherStr = fs.teacher?._id ? fs.teacher._id.toString() : (fs.teacher ? fs.teacher.toString() : '');
+    const replStr = fs.replacementTeacher?._id ? fs.replacementTeacher._id.toString() : (fs.replacementTeacher ? fs.replacementTeacher.toString() : '');
+    const fsDateStr = normalizeDateOnlyToUtc(fs.date)?.toISOString().split('T')[0] || '';
+    const daySlots = (teacherSlotsByDate.get(fsDateStr) || []).filter(
+      (item: any) => item._id?.toString() !== fs._id?.toString()
+    );
+    const nextConflict = targetTeacher && fs.startTime && fs.endTime
+      ? checkIntervalConflict(daySlots, { startTime: fs.startTime, endTime: fs.endTime })
+      : false;
+
+    let changed = false;
+    if (currTeacherStr !== String(targetTeacher || '')) {
+      fs.teacher = targetTeacher;
+      changed = true;
+    }
+    if (oldTeacherId && replStr === oldTeacherId) {
+      fs.replacementTeacher = undefined;
+      changed = true;
+    }
+    if (Boolean(fs.conflict) !== Boolean(nextConflict)) {
+      fs.conflict = nextConflict;
+      changed = true;
+    }
+    if (changed) dirtyUpcoming.push(fs);
+  }
+
+  for (let i = 0; i < dirtyUpcoming.length; i += CHUNK_SIZE) {
+    await Promise.all(dirtyUpcoming.slice(i, i + CHUNK_SIZE).map((s: any) => s.save()));
+  }
+}
+
 export const updateBatch = async (req: Request, res: Response): Promise<void> => {
   try {
     const batch = await Batch.findById(req.params.id as string);
@@ -797,9 +939,13 @@ export const updateBatch = async (req: Request, res: Response): Promise<void> =>
     const newDayTimingsStr = req.body.dayTimings !== undefined ? JSON.stringify(req.body.dayTimings || {}) : oldDayTimingsStr;
     const timingChanged = newTimingStr !== oldTimingStr || newDayTimingsStr !== oldDayTimingsStr || (req.body.timeMode !== undefined && req.body.timeMode !== batch.timeMode);
 
+    const oldPreCompleted = Number(batch.preCompletedClasses) || 0;
+    const preCompletedChanged =
+      req.body.preCompletedClasses !== undefined &&
+      Number(req.body.preCompletedClasses) !== oldPreCompleted;
     const sessionsChanged =
       (req.body.numberOfSessions !== undefined && req.body.numberOfSessions !== batch.numberOfSessions) ||
-      (req.body.preCompletedClasses !== undefined && Number(req.body.preCompletedClasses) !== Number(batch.preCompletedClasses));
+      preCompletedChanged;
 
     const datesChanged = startDateChanged || daysChanged || timingChanged || sessionsChanged;
 
@@ -841,6 +987,10 @@ export const updateBatch = async (req: Request, res: Response): Promise<void> =>
 
     const kolkataNow = getKolkataNow();
     const effectiveStartDate = batch.startDate ? (normalizeDateOnlyToUtc(batch.startDate)?.toISOString().split('T')[0] || '') : '';
+    const realConductedCompletedCount = existingSchedules.filter(
+      (s: any) => s.status === 'Completed' && s.notes !== AUTO_COMPLETED_NOTE
+    ).length;
+    const dbCompletedTotal = existingSchedules.filter((s: any) => s.status === 'Completed').length;
     let validatedUpdatePreCompleted = Number(batch.preCompletedClasses) || 0;
 
     if (isRestartedBatch) {
@@ -857,17 +1007,28 @@ export const updateBatch = async (req: Request, res: Response): Promise<void> =>
         }
         validatedUpdatePreCompleted = pre;
       }
-      const batchCompletedInDb = existingSchedules.filter((s: any) => s.status === 'Completed').length;
-      if (batch.restartedFromBatch) {
-        if (batch.preRestartCompletedClasses === undefined || req.body.preCompletedClasses !== undefined) {
-          batch.preRestartCompletedClasses = Math.max(0, validatedUpdatePreCompleted - batchCompletedInDb);
-        }
-      } else if (batch.preRestartCompletedClasses === undefined) {
-        batch.preRestartCompletedClasses = validatedUpdatePreCompleted;
+      if (batch.restartedFromBatch || batch.preRestartCompletedClasses === undefined || req.body.preCompletedClasses !== undefined) {
+        batch.preRestartCompletedClasses = Math.max(0, validatedUpdatePreCompleted - dbCompletedTotal);
       }
     } else if (effectiveStartDate) {
+      const requestedPre =
+        req.body.preCompletedClasses !== undefined && req.body.preCompletedClasses !== ''
+          ? Number(req.body.preCompletedClasses)
+          : undefined;
+      if (requestedPre !== undefined && (isNaN(requestedPre) || requestedPre < 0 || !Number.isInteger(requestedPre))) {
+        res.status(400).json({ message: 'Total Completed Classes must be a whole number 0 or greater' });
+        return;
+      }
+      if (requestedPre !== undefined && batch.numberOfSessions && requestedPre > Number(batch.numberOfSessions)) {
+        res.status(400).json({ message: `Total Completed Classes cannot exceed total classes (${batch.numberOfSessions})` });
+        return;
+      }
+
       if (effectiveStartDate > kolkataNow.todayStr) {
-        validatedUpdatePreCompleted = 0;
+        validatedUpdatePreCompleted = Math.max(
+          realConductedCompletedCount,
+          requestedPre !== undefined ? requestedPre : (startDateChanged ? oldPreCompleted : 0)
+        );
       } else if (effectiveStartDate === kolkataNow.todayStr) {
         const todayParts = effectiveStartDate.split('-').map(Number);
         const todayUtc = new Date(Date.UTC(todayParts[0], todayParts[1] - 1, todayParts[2], 12, 0, 0));
@@ -876,29 +1037,24 @@ export const updateBatch = async (req: Request, res: Response): Promise<void> =>
         const effectiveDays = batch.days || [];
         const isTodayClassDay = Array.isArray(effectiveDays) && effectiveDays.includes(todayDayName);
 
+        let todayAutoCompleted = 0;
         if (isTodayClassDay) {
           const timingObj = (batch.dayTimings && batch.dayTimings[todayDayName]) || batch.timing || {};
           const [th, tm] = (timingObj.startTime || '09:00').split(':').map(Number);
           const startMins = (th || 0) * 60 + (tm || 0);
           if (kolkataNow.currentTotalMinutes >= startMins) {
-            validatedUpdatePreCompleted = 1;
-          } else {
-            validatedUpdatePreCompleted = 0;
+            todayAutoCompleted = 1;
           }
-        } else {
-          validatedUpdatePreCompleted = 0;
         }
-      } else if (req.body.preCompletedClasses !== undefined) {
-        const pre = Number(req.body.preCompletedClasses);
-        if (isNaN(pre) || pre < 0 || !Number.isInteger(pre)) {
-          res.status(400).json({ message: 'Total Completed Classes must be a whole number 0 or greater' });
-          return;
-        }
-        if (batch.numberOfSessions && pre > Number(batch.numberOfSessions)) {
-          res.status(400).json({ message: `Total Completed Classes cannot exceed total classes (${batch.numberOfSessions})` });
-          return;
-        }
-        validatedUpdatePreCompleted = pre;
+        validatedUpdatePreCompleted = Math.max(
+          realConductedCompletedCount,
+          todayAutoCompleted,
+          requestedPre !== undefined ? requestedPre : oldPreCompleted
+        );
+      } else if (requestedPre !== undefined) {
+        validatedUpdatePreCompleted = Math.max(realConductedCompletedCount, requestedPre);
+      } else {
+        validatedUpdatePreCompleted = Math.max(realConductedCompletedCount, oldPreCompleted);
       }
     }
 
@@ -923,7 +1079,6 @@ export const updateBatch = async (req: Request, res: Response): Promise<void> =>
     const targetTeacher = updated.assignedTeacher || null;
     const targetTeacherStr = targetTeacher ? (targetTeacher._id || targetTeacher).toString() : '';
 
-    // When teacher changes, lock completed class history to the historical teacher
     let oldTeacherName = '';
     let newTeacherName = '';
     if (teacherChanged) {
@@ -936,21 +1091,8 @@ export const updateBatch = async (req: Request, res: Response): Promise<void> =>
           const newDoc = await Teacher.findById(newTeacherId).populate('user', 'name');
           newTeacherName = newDoc?.name || (newDoc as any)?.user?.name || 'Teacher';
         }
-        const existingCompletedSchedules = await Schedule.find({ batch: updated._id, status: 'Completed' });
-        for (const cs of existingCompletedSchedules) {
-          let m = false;
-          if (!cs.completedBy) {
-            cs.completedBy = cs.replacementTeacher || cs.teacher || oldTeacherId;
-            m = true;
-          }
-          if (!cs.completedByName) {
-            cs.completedByName = oldTeacherName || cs.teacher?.name || 'Teacher';
-            m = true;
-          }
-          if (m) await cs.save();
-        }
       } catch (hErr: any) {
-        console.warn('Error preserving completed schedule conductor:', hErr?.message);
+        console.warn('Error fetching teacher display names:', hErr?.message);
       }
     }
 
@@ -1010,7 +1152,7 @@ export const updateBatch = async (req: Request, res: Response): Promise<void> =>
         // Requirement 6: Do not change past attendance records or completed class history
         if (!sDateStr || sDateStr < kolkata.todayStr) continue;
         // If today's class has already been marked with attendance, leave it untouched
-        if (sDateStr === kolkata.todayStr && Array.isArray(s.attendance) && s.attendance.some((a: any) => a.isPresent !== undefined)) {
+        if (sDateStr === kolkata.todayStr && Array.isArray(s.attendance) && s.attendance.some((a: any) => Boolean(a.isPresent))) {
           continue;
         }
 
@@ -1046,20 +1188,26 @@ export const updateBatch = async (req: Request, res: Response): Promise<void> =>
         console.log(`🔄 Auto-scheduled ${generated} class(es) for batch "${updated.name}"`);
       }
     } else if (datesChanged && canGenerateSchedules) {
-      // Days or start date changed: remove ONLY upcoming uncompleted non-archived sessions and regenerate
+      // Days, timing, or start date changed: remove unconducted Scheduled sessions cleanly
+      // and regenerate auto-placeholder Completed slots if startDate or preCompletedClasses changed
       const existingAll = await Schedule.find({ batch: updated._id });
-      const upcomingIdsToDelete: string[] = [];
+      const idsToDelete: string[] = [];
       for (const s of existingAll) {
-        if (s.isArchived || s.status !== 'Scheduled') continue;
-        const sDateStr = normalizeDateOnlyToUtc(s.date)?.toISOString().split('T')[0];
-        const isUpcoming = sDateStr && sDateStr >= kolkata.todayStr;
-        const hasAttendance = Array.isArray(s.attendance) && s.attendance.some((a: any) => a.isPresent !== undefined);
-        if (isUpcoming && !hasAttendance) {
-          upcomingIdsToDelete.push(s._id.toString());
+        if (s.isArchived) continue;
+        const hasAttendance = Array.isArray(s.attendance) && s.attendance.some((a: any) => Boolean(a.isPresent));
+        if (s.status === 'Scheduled' && !hasAttendance) {
+          idsToDelete.push(s._id.toString());
+        } else if (
+          (startDateChanged || preCompletedChanged) &&
+          !isRestartedBatch &&
+          s.status === 'Completed' &&
+          s.notes === AUTO_COMPLETED_NOTE
+        ) {
+          idsToDelete.push(s._id.toString());
         }
       }
-      if (upcomingIdsToDelete.length > 0) {
-        await Schedule.deleteMany({ _id: { $in: upcomingIdsToDelete } });
+      if (idsToDelete.length > 0) {
+        await Schedule.deleteMany({ _id: { $in: idsToDelete } });
       }
       const generated = await generateUpdatedSchedules();
       console.log(`🔄 Auto-scheduled/regenerated ${generated} class(es) for batch "${updated.name}"`);
@@ -1069,18 +1217,13 @@ export const updateBatch = async (req: Request, res: Response): Promise<void> =>
     }
 
     if (teacherChanged) {
-      // Surgically ensure all upcoming non-archived scheduled slots reflect the new assigned teacher
-      const futureScheds = await Schedule.find({ batch: updated._id, status: 'Scheduled' });
-      const dirtyScheds = futureScheds.filter((fs: any) => !fs.isArchived && fs.teacher?.toString() !== targetTeacherStr);
-      const CHUNK_SIZE = 10;
-      for (let i = 0; i < dirtyScheds.length; i += CHUNK_SIZE) {
-        await Promise.all(
-          dirtyScheds.slice(i, i + CHUNK_SIZE).map((fs: any) => {
-            fs.teacher = targetTeacher;
-            return fs.save();
-          })
-        );
-      }
+      await syncBatchTeacherAndCalendar({
+        batch: updated,
+        newTeacherId: targetTeacherStr,
+        oldTeacherId,
+        oldTeacherName,
+        ensureGenerated: true,
+      });
     }
 
     // Automatically sync assigned teacher to all enrolled students in this batch and record teacherHistory
