@@ -17,6 +17,7 @@ export interface StoredPushSubscription {
     p256dh: string;
     auth: string;
   };
+  vapidPublicKey?: string;
   userAgent?: string;
   deviceLabel?: string;
   createdAt: string;
@@ -189,8 +190,42 @@ function persistVapidKeysIfMissing(publicKey: string, privateKey: string, subjec
   }
 }
 
+const P256_ORDER_BYTES = Buffer.from(
+  'ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551',
+  'hex'
+);
+
 /**
- * Ensures VAPID keys exist in env or disk (auto-generating persistent keys if absent) and configures web-push.
+ * Derives a deterministic, high-entropy P-256 VAPID keypair from SUPABASE_SERVICE_ROLE_KEY.
+ * Guarantees all server instances, PM2 workers, and ephemeral Render redeploys share one stable keypair.
+ */
+function deriveDeterministicVapidKeysFromSecret(secret: string): { publicKey: string; privateKey: string } {
+  let privBuf: Buffer | null = null;
+  for (let counter = 0; counter < 32; counter++) {
+    const candidate = crypto
+      .createHmac('sha256', secret)
+      .update(`logicbox-vapid-p256-v1:${counter}`)
+      .digest();
+    const isZero = candidate.every((b) => b === 0);
+    if (!isZero && Buffer.compare(candidate, P256_ORDER_BYTES) < 0) {
+      privBuf = candidate;
+      break;
+    }
+  }
+  if (!privBuf) {
+    throw new Error('Failed to derive valid P-256 scalar for VAPID keypair');
+  }
+
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.setPrivateKey(privBuf);
+  return {
+    publicKey: ecdh.getPublicKey('base64url'),
+    privateKey: privBuf.toString('base64url'),
+  };
+}
+
+/**
+ * Ensures VAPID keys stay identical across deploys/workers (explicit env > file > deterministic secret > generated).
  */
 export function ensureVapidConfigured(): { publicKey: string; privateKey: string; subject: string } {
   const root = resolveBackendRoot();
@@ -214,10 +249,17 @@ export function ensureVapidConfigured(): { publicKey: string; privateKey: string
     'mailto:support@logicbox.edu';
 
   if (!publicKey || !privateKey) {
-    const generated = webpush.generateVAPIDKeys();
-    publicKey = generated.publicKey;
-    privateKey = generated.privateKey;
-    persistVapidKeysIfMissing(publicKey, privateKey, subject);
+    const sharedSecret = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+    if (sharedSecret && sharedSecret.length >= 20) {
+      const derived = deriveDeterministicVapidKeysFromSecret(sharedSecret);
+      publicKey = derived.publicKey;
+      privateKey = derived.privateKey;
+    } else {
+      const generated = webpush.generateVAPIDKeys();
+      publicKey = generated.publicKey;
+      privateKey = generated.privateKey;
+      persistVapidKeysIfMissing(publicKey, privateKey, subject);
+    }
   }
 
   process.env.VAPID_PUBLIC_KEY = publicKey;
@@ -369,6 +411,7 @@ export async function saveUserPushSubscription(
     throw new Error('Invalid push subscription payload (missing endpoint or encryption keys)');
   }
 
+  const { publicKey: currentVapidPublicKey } = ensureVapidConfigured();
   const endpoint = subscription.endpoint.trim();
   const nowIso = new Date().toISOString();
 
@@ -390,8 +433,15 @@ export async function saveUserPushSubscription(
     }
   }
 
+  // Drop obsolete subscriptions signed with an older/unmatched VAPID key
   const existingSubs: StoredPushSubscription[] = Array.isArray(targetUser.pushSubscriptions)
-    ? targetUser.pushSubscriptions.filter((s) => s && typeof s.endpoint === 'string')
+    ? targetUser.pushSubscriptions.filter(
+        (s) =>
+          s &&
+          typeof s.endpoint === 'string' &&
+          (!s.vapidPublicKey || s.vapidPublicKey === currentVapidPublicKey) &&
+          (s.endpoint === endpoint || s.vapidPublicKey === currentVapidPublicKey)
+      )
     : [];
   const existingIdx = existingSubs.findIndex((s) => s.endpoint === endpoint);
 
@@ -402,6 +452,7 @@ export async function saveUserPushSubscription(
       p256dh: subscription.keys.p256dh.trim(),
       auth: subscription.keys.auth.trim(),
     },
+    vapidPublicKey: currentVapidPublicKey,
     userAgent: meta?.userAgent || existingSubs[existingIdx]?.userAgent || '',
     deviceLabel: meta?.deviceLabel || existingSubs[existingIdx]?.deviceLabel || '',
     createdAt: existingSubs[existingIdx]?.createdAt || nowIso,
@@ -460,14 +511,20 @@ export async function getUserPushStatus(userId: string): Promise<{
 }> {
   const { publicKey } = ensureVapidConfigured();
   const user = await User.findById(userId);
-  const subs: StoredPushSubscription[] = Array.isArray(user?.pushSubscriptions)
+  const rawSubs: StoredPushSubscription[] = Array.isArray(user?.pushSubscriptions)
     ? user.pushSubscriptions.filter((s) => s && typeof s.endpoint === 'string')
     : [];
 
+  // Prune any legacy or rotated-VAPID-key subscriptions so browsers auto-refresh cleanly
+  const validSubs = rawSubs.filter((s) => s.vapidPublicKey === publicKey);
+  if (validSubs.length !== rawSubs.length && user) {
+    await User.update(userId, { pushSubscriptions: validSubs });
+  }
+
   return {
     vapidPublicKey: publicKey,
-    subscriptionCount: subs.length,
-    endpoints: subs.map((s) => s.endpoint),
+    subscriptionCount: validSubs.length,
+    endpoints: validSubs.map((s) => s.endpoint),
   };
 }
 
@@ -496,14 +553,21 @@ export async function sendWebPushToUser(
     };
   }
 
-  ensureVapidConfigured();
+  const { publicKey: currentVapidPublicKey } = ensureVapidConfigured();
   const serialized = JSON.stringify(payload);
   const expiredEndpoints = new Set<string>();
   const errors: string[] = [];
+  let hadVapidMismatch = false;
   let delivered = 0;
 
   await Promise.all(
     subs.map(async (sub) => {
+      if (sub.vapidPublicKey && sub.vapidPublicKey !== currentVapidPublicKey) {
+        expiredEndpoints.add(sub.endpoint);
+        hadVapidMismatch = true;
+        return;
+      }
+
       try {
         const sendFn = pushSenderOverride || ((s: webpush.PushSubscription, p: string, o?: webpush.RequestOptions) => webpush.sendNotification(s, p, o));
         await sendFn(
@@ -518,11 +582,25 @@ export async function sendWebPushToUser(
         delivered += 1;
       } catch (err: any) {
         const statusCode = Number(err?.statusCode || err?.code || 0);
-        if (statusCode === 404 || statusCode === 410) {
+        const msg = String(err?.body || err?.message || `Push HTTP ${statusCode || 'error'}`).trim();
+        const lowerMsg = msg.toLowerCase();
+        const isVapidOrStaleError =
+          statusCode === 404 ||
+          statusCode === 410 ||
+          ((statusCode === 400 || statusCode === 401 || statusCode === 403) &&
+            (lowerMsg.includes('vapid') ||
+              lowerMsg.includes('applicationserverkey') ||
+              lowerMsg.includes('unsubscribed') ||
+              lowerMsg.includes('not registered') ||
+              lowerMsg.includes('invalidregistration')));
+
+        if (isVapidOrStaleError) {
           expiredEndpoints.add(sub.endpoint);
+          if (lowerMsg.includes('vapid') || lowerMsg.includes('applicationserverkey')) {
+            hadVapidMismatch = true;
+          }
         }
-        const msg = err?.body || err?.message || `Push HTTP ${statusCode || 'error'}`;
-        errors.push(String(msg));
+        errors.push(msg);
       }
     })
   );
@@ -540,11 +618,20 @@ export async function sendWebPushToUser(
     }
   }
 
+  let errorSummary: string | undefined;
+  if (delivered === 0) {
+    if (hadVapidMismatch) {
+      errorSummary = `No active browser push subscription for ${user.name || user.email} (VAPID key mismatch cleared; reopen LogicBox to re-sync device).`;
+    } else {
+      errorSummary = errors.join('; ') || 'Push delivery failed';
+    }
+  }
+
   return {
     delivered,
     attempted: subs.length,
     removedExpired: expiredEndpoints.size,
-    error: delivered === 0 ? errors.join('; ') || 'Push delivery failed' : undefined,
+    error: errorSummary,
   };
 }
 

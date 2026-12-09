@@ -33,6 +33,19 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   return outputArray;
 }
 
+function doesSubscriptionMatchVapidKey(
+  sub: PushSubscription,
+  expectedKey: Uint8Array<ArrayBuffer>
+): boolean | null {
+  const existingAppServerKey = sub.options?.applicationServerKey;
+  if (!existingAppServerKey) return null;
+  const existingBytes = new Uint8Array(existingAppServerKey);
+  return (
+    existingBytes.length === expectedKey.length &&
+    existingBytes.every((val, idx) => val === expectedKey[idx])
+  );
+}
+
 function checkBrowserSupport(): { supported: boolean; reason: string | null } {
   if (typeof window === "undefined") {
     return { supported: false, reason: "Push notifications are only available in the browser." };
@@ -103,22 +116,39 @@ export const usePushStore = create<PushState>((set, get) => ({
 
     try {
       const reg = await getReadyServiceWorker();
-      const browserSub = await reg.pushManager.getSubscription();
-      const endpoint = browserSub?.endpoint || null;
+      let browserSub = await reg.pushManager.getSubscription();
+      let endpoint = browserSub?.endpoint || null;
 
       let subscriptionCount = browserSub ? 1 : 0;
       if (token) {
         try {
           const { data } = await api.get("/notifications/push/status");
           subscriptionCount = Number(data?.subscriptionCount || 0);
+          const serverVapidKey: string | undefined = data?.vapidPublicKey;
 
-          // Ensure browser's active subscription stays linked to the currently logged-in account
-          if (permission === "granted" && browserSub) {
+          // Ensure active browser subscription matches server VAPID key & stays linked to current user
+          if (permission === "granted" && browserSub && serverVapidKey) {
+            const expectedKey = urlBase64ToUint8Array(serverVapidKey);
+            const keyMatch = doesSubscriptionMatchVapidKey(browserSub, expectedKey);
             const linkedEndpoints: string[] = Array.isArray(data?.endpoints) ? data.endpoints : [];
-            if (!linkedEndpoints.includes(browserSub.endpoint)) {
-              const subJson = browserSub.toJSON();
+            const isLinkedOnServer = linkedEndpoints.includes(browserSub.endpoint);
+
+            if (keyMatch === false || (keyMatch === null && !isLinkedOnServer)) {
+              // Browser subscription used an obsolete/rotated VAPID key; silently refresh it
+              await browserSub.unsubscribe();
+              browserSub = await reg.pushManager.subscribe({
+                userVisibleOnly: true,
+                applicationServerKey: expectedKey,
+              });
+              endpoint = browserSub.endpoint;
               const res = await api.post("/notifications/push/subscribe", {
-                subscription: subJson,
+                subscription: browserSub.toJSON(),
+                deviceLabel: detectDeviceLabel(),
+              });
+              subscriptionCount = Number(res.data?.totalSubscriptions || 1);
+            } else if (!isLinkedOnServer) {
+              const res = await api.post("/notifications/push/subscribe", {
+                subscription: browserSub.toJSON(),
                 deviceLabel: detectDeviceLabel(),
               });
               subscriptionCount = Number(res.data?.totalSubscriptions || 1);
@@ -186,16 +216,10 @@ export const usePushStore = create<PushState>((set, get) => ({
 
       // If existing subscription used a rotated VAPID key, resubscribe cleanly
       if (browserSub) {
-        const existingAppServerKey = browserSub.options?.applicationServerKey;
-        if (existingAppServerKey) {
-          const existingBytes = new Uint8Array(existingAppServerKey);
-          const keysMatch =
-            existingBytes.length === expectedKey.length &&
-            existingBytes.every((val, idx) => val === expectedKey[idx]);
-          if (!keysMatch) {
-            await browserSub.unsubscribe();
-            browserSub = null;
-          }
+        const keyMatch = doesSubscriptionMatchVapidKey(browserSub, expectedKey);
+        if (keyMatch === false || keyMatch === null) {
+          await browserSub.unsubscribe();
+          browserSub = null;
         }
       }
 
@@ -283,12 +307,38 @@ export const usePushStore = create<PushState>((set, get) => ({
       });
       return true;
     } catch (err: any) {
+      const errMsg = String(err?.response?.data?.message || err?.message || "");
+      const needsResync =
+        errMsg.toLowerCase().includes("vapid") ||
+        errMsg.toLowerCase().includes("no active") ||
+        errMsg.toLowerCase().includes("re-sync");
+
+      if (needsResync) {
+        try {
+          await get().syncState();
+          await api.post("/notifications/push/test");
+          set({
+            isLoading: false,
+            error: null,
+            successMessage: "Refreshed push keys & dispatched test notification! Check your system tray.",
+          });
+          return true;
+        } catch (retryErr: any) {
+          set({
+            isLoading: false,
+            error:
+              retryErr?.response?.data?.message ||
+              retryErr?.message ||
+              "Could not send test push notification.",
+            successMessage: null,
+          });
+          return false;
+        }
+      }
+
       set({
         isLoading: false,
-        error:
-          err?.response?.data?.message ||
-          err?.message ||
-          "Could not send test push notification.",
+        error: errMsg || "Could not send test push notification.",
         successMessage: null,
       });
       return false;
