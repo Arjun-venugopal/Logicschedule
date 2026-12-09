@@ -2,7 +2,7 @@
 
 import { useState, useRef, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/axios";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { RecordPaymentModal } from "../payments/RecordPaymentModal";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useAuthStore } from "@/store/authStore";
 import { usePushStore } from "@/store/pushStore";
 import { formatTime12h } from "@/lib/utils";
 
@@ -52,6 +53,8 @@ const REMINDER_STATUS_BADGE: Record<DemoReminderItem["status"], string> = {
 
 export function NotificationDropdown() {
   const router = useRouter();
+  const queryClient = useQueryClient();
+  const currentUser = useAuthStore((s) => s.user);
   const [isOpen, setIsOpen] = useState(false);
   const { isTeacher, isAdmin, isSalesPerson, canRead } = usePermissions();
   const canPollPayments = !isTeacher && (isAdmin || isSalesPerson || canRead("payments") || canRead("demoSessions"));
@@ -223,7 +226,12 @@ export function NotificationDropdown() {
                   !pushSubscribed ? (
                     <button
                       type="button"
-                      onClick={() => subscribePush()}
+                      onClick={async () => {
+                        const ok = await subscribePush();
+                        if (ok) {
+                          queryClient.invalidateQueries({ queryKey: ["demo-reminder-notifications"] });
+                        }
+                      }}
                       disabled={pushLoading}
                       className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-amber-500 hover:bg-amber-400 text-black transition-colors disabled:opacity-50 shrink-0"
                     >
@@ -348,7 +356,30 @@ export function NotificationDropdown() {
                             You have an upcoming demo session in one hour. Please be ready.
                           </p>
                           {rem.status === "Failed" && rem.lastError && (
-                            <p className="text-[10px] text-red-400 mt-1">Delivery issue: {rem.lastError}</p>
+                            <div className="mt-1 space-y-1.5">
+                              <p className="text-[10px] text-red-400">Delivery issue: {rem.lastError}</p>
+                              {!pushSubscribed &&
+                                pushSupported &&
+                                pushPermission !== "denied" &&
+                                rem.lastError.includes("No active browser push subscription") &&
+                                currentUser?._id &&
+                                String(rem.recipientUserId) === String(currentUser._id) && (
+                                  <button
+                                    type="button"
+                                    onClick={async (e) => {
+                                      e.stopPropagation();
+                                      const ok = await subscribePush();
+                                      if (ok) {
+                                        queryClient.invalidateQueries({ queryKey: ["demo-reminder-notifications"] });
+                                      }
+                                    }}
+                                    disabled={pushLoading}
+                                    className="px-2.5 py-1 rounded-md text-[10px] font-bold bg-amber-500 hover:bg-amber-400 text-black transition-colors disabled:opacity-50"
+                                  >
+                                    {pushLoading ? "Enabling..." : "Enable & Deliver Now"}
+                                  </button>
+                                )}
+                            </div>
                           )}
                           {rem.status === "Cancelled" && rem.cancelReason && (
                             <p className="text-[10px] text-neutral-500 mt-1">{rem.cancelReason}</p>

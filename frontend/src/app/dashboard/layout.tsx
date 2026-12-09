@@ -9,6 +9,7 @@ import { useAuthStore } from "@/store/authStore";
 import { useSearchStore } from "@/store/searchStore";
 import { usePwa } from "@/components/pwa/PwaProvider";
 import { NotificationDropdown } from "@/components/notifications/NotificationPanel";
+import PushPermissionPromptBanner from "@/components/notifications/PushPermissionPromptBanner";
 import { SessionMenuDropdown } from "@/components/dashboard/SessionMenuDropdown";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -558,6 +559,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
         {/* Page Content */}
         <div className="flex-1 overflow-y-auto p-3 sm:p-4 md:p-6 lg:p-8 w-full min-w-0">
+          <PushPermissionPromptBanner />
           {children}
         </div>
       </main>

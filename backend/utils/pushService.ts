@@ -92,6 +92,31 @@ let sweepInFlight = false;
 
 const activeTimers = new Map<string, NodeJS.Timeout>();
 const inFlightDeliveries = new Set<string>();
+const demoUpdateLocks = new Map<string, Promise<any>>();
+
+/**
+ * Serializes read-modify-write operations per demo session to prevent concurrent lost updates
+ * when teacher and salesperson reminders fire simultaneously.
+ */
+async function withDemoLock<T>(demoId: string, task: () => Promise<T>): Promise<T> {
+  const previous = demoUpdateLocks.get(demoId) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => gate);
+  demoUpdateLocks.set(demoId, chained);
+
+  await previous;
+  try {
+    return await task();
+  } finally {
+    release();
+    if (demoUpdateLocks.get(demoId) === chained) {
+      demoUpdateLocks.delete(demoId);
+    }
+  }
+}
 
 /**
  * Overrides the Web Push transport function (used by automated tests to assert delivery without network calls).
@@ -333,12 +358,13 @@ function isValidPushSubscription(sub: any): sub is {
 
 /**
  * Saves or updates a user's Web Push subscription and removes that endpoint from other users on the same device.
+ * Also automatically delivers any active-window reminders that previously failed due to missing subscription.
  */
 export async function saveUserPushSubscription(
   userId: string,
   subscription: any,
   meta?: { userAgent?: string; deviceLabel?: string }
-): Promise<{ totalSubscriptions: number }> {
+): Promise<{ totalSubscriptions: number; deliveredOverdueCount: number }> {
   if (!isValidPushSubscription(subscription)) {
     throw new Error('Invalid push subscription payload (missing endpoint or encryption keys)');
   }
@@ -391,7 +417,15 @@ export async function saveUserPushSubscription(
     .slice(-MAX_SUBSCRIPTIONS_PER_USER);
 
   await User.update(String(userId), { pushSubscriptions: capped });
-  return { totalSubscriptions: capped.length };
+
+  let deliveredOverdueCount = 0;
+  try {
+    deliveredOverdueCount = await deliverOverdueRemindersForUser(String(userId));
+  } catch (err: any) {
+    console.warn('[WebPush] Could not retry overdue reminders after subscribe:', err?.message);
+  }
+
+  return { totalSubscriptions: capped.length, deliveredOverdueCount };
 }
 
 /**
@@ -458,7 +492,7 @@ export async function sendWebPushToUser(
       delivered: 0,
       attempted: 0,
       removedExpired: 0,
-      error: `No active browser push subscription for ${user.name || user.email}`,
+      error: `No active browser push subscription for ${user.name || user.email}. Ask them to open LogicBox and enable Demo Reminders.`,
     };
   }
 
@@ -705,7 +739,11 @@ function scheduleReminderTimer(reminder: DemoReminderRecord): void {
 /**
  * Atomically verifies pending state in DB, prevents duplicates, dispatches Web Push, and updates status.
  */
-export async function deliverDemoReminder(demoSessionId: string, reminderId: string): Promise<boolean> {
+export async function deliverDemoReminder(
+  demoSessionId: string,
+  reminderId: string,
+  options?: { allowRetryOnMissingSubscription?: boolean }
+): Promise<boolean> {
   const lockKey = timerKey(demoSessionId, reminderId);
   if (inFlightDeliveries.has(lockKey)) {
     return false;
@@ -713,103 +751,116 @@ export async function deliverDemoReminder(demoSessionId: string, reminderId: str
 
   inFlightDeliveries.add(lockKey);
   try {
-    const demo = await DemoSession.findById(demoSessionId);
-    if (!demo || !Array.isArray(demo.reminderNotifications)) {
-      clearTimersForDemo(demoSessionId);
-      return false;
-    }
+    return await withDemoLock(demoSessionId, async () => {
+      const demo = await DemoSession.findById(demoSessionId);
+      if (!demo || !Array.isArray(demo.reminderNotifications)) {
+        clearTimersForDemo(demoSessionId);
+        return false;
+      }
 
-    const list: DemoReminderRecord[] = [...demo.reminderNotifications];
-    const idx = list.findIndex((r) => r.id === reminderId);
-    if (idx === -1) return false;
+      const list: DemoReminderRecord[] = [...demo.reminderNotifications];
+      const idx = list.findIndex((r) => r.id === reminderId);
+      if (idx === -1) return false;
 
-    const current = { ...list[idx] };
-    if (current.status !== 'Pending') {
-      return false;
-    }
+      const current = { ...list[idx] };
+      const canRetryMissingSub =
+        Boolean(options?.allowRetryOnMissingSubscription) &&
+        current.status === 'Failed' &&
+        String(current.lastError || '').includes('No active browser push subscription');
 
-    const nowIso = new Date().toISOString();
-    const demoStatus = String(demo.status || '').trim().toLowerCase();
-    const demoStartMs = new Date(current.demoStartUtc).getTime();
+      if (current.status !== 'Pending' && !canRetryMissingSub) {
+        return false;
+      }
 
-    if (INACTIVE_DEMO_STATUSES.has(demoStatus)) {
-      list[idx] = {
-        ...current,
-        status: 'Cancelled',
-        cancelledAt: nowIso,
-        cancelReason: `Demo marked as ${demo.status}`,
-        updatedAt: nowIso,
-      };
-      await DemoSession.findByIdAndUpdate(demoSessionId, { reminderNotifications: list });
-      return false;
-    }
+      const nowIso = new Date().toISOString();
+      const demoStatus = String(demo.status || '').trim().toLowerCase();
+      const demoStartMs = new Date(current.demoStartUtc).getTime();
 
-    if (!isNaN(demoStartMs) && demoStartMs <= Date.now()) {
-      list[idx] = {
-        ...current,
-        status: 'Cancelled',
-        cancelledAt: nowIso,
-        cancelReason: 'Demo start time already passed before delivery',
-        updatedAt: nowIso,
-      };
-      await DemoSession.findByIdAndUpdate(demoSessionId, { reminderNotifications: list });
-      return false;
-    }
+      if (INACTIVE_DEMO_STATUSES.has(demoStatus)) {
+        list[idx] = {
+          ...current,
+          status: 'Cancelled',
+          cancelledAt: nowIso,
+          cancelReason: `Demo marked as ${demo.status}`,
+          updatedAt: nowIso,
+        };
+        await DemoSession.findByIdAndUpdate(demoSessionId, { reminderNotifications: list });
+        return false;
+      }
 
-    // Duplicate prevention: verify no other Sent record shares this exact dedupeKey
-    const alreadySent = list.some(
-      (r, otherIdx) => otherIdx !== idx && r.dedupeKey === current.dedupeKey && r.status === 'Sent'
-    );
-    if (alreadySent) {
-      list[idx] = {
-        ...current,
-        status: 'Cancelled',
-        cancelledAt: nowIso,
-        cancelReason: 'Duplicate notification prevented',
-        updatedAt: nowIso,
-      };
-      await DemoSession.findByIdAndUpdate(demoSessionId, { reminderNotifications: list });
-      return false;
-    }
+      if (!isNaN(demoStartMs) && demoStartMs <= Date.now()) {
+        list[idx] = {
+          ...current,
+          status: 'Cancelled',
+          cancelledAt: nowIso,
+          cancelReason: 'Demo start time already passed before delivery',
+          updatedAt: nowIso,
+        };
+        await DemoSession.findByIdAndUpdate(demoSessionId, { reminderNotifications: list });
+        return false;
+      }
 
-    const payload = buildReminderPayload(current);
-    const result = await sendWebPushToUser(current.recipientUserId, payload);
+      // Duplicate prevention: verify no other Sent record shares this exact dedupeKey
+      const alreadySent = list.some(
+        (r, otherIdx) => otherIdx !== idx && r.dedupeKey === current.dedupeKey && r.status === 'Sent'
+      );
+      if (alreadySent) {
+        list[idx] = {
+          ...current,
+          status: 'Cancelled',
+          cancelledAt: nowIso,
+          cancelReason: 'Duplicate notification prevented',
+          updatedAt: nowIso,
+        };
+        await DemoSession.findByIdAndUpdate(demoSessionId, { reminderNotifications: list });
+        return false;
+      }
 
-    // Re-read latest reminder list before committing Sent/Failed to minimize race overwrite
-    const latestDemo = await DemoSession.findById(demoSessionId);
-    const latestList: DemoReminderRecord[] = Array.isArray(latestDemo?.reminderNotifications)
-      ? [...latestDemo.reminderNotifications]
-      : list;
-    const latestIdx = latestList.findIndex((r) => r.id === reminderId);
-    if (latestIdx === -1 || latestList[latestIdx].status !== 'Pending') {
-      return false;
-    }
+      const payload = buildReminderPayload(current);
+      const result = await sendWebPushToUser(current.recipientUserId, payload);
 
-    const attempts = (latestList[latestIdx].attempts || 0) + 1;
-    if (result.delivered > 0) {
+      const latestDemo = await DemoSession.findById(demoSessionId);
+      const latestList: DemoReminderRecord[] = Array.isArray(latestDemo?.reminderNotifications)
+        ? [...latestDemo.reminderNotifications]
+        : list;
+      const latestIdx = latestList.findIndex((r) => r.id === reminderId);
+      if (latestIdx === -1) return false;
+      const latestCurrent = latestList[latestIdx];
+      const latestStillRetriable =
+        latestCurrent.status === 'Pending' ||
+        (Boolean(options?.allowRetryOnMissingSubscription) &&
+          latestCurrent.status === 'Failed' &&
+          String(latestCurrent.lastError || '').includes('No active browser push subscription'));
+      if (!latestStillRetriable) {
+        return false;
+      }
+
+      const attempts = (latestCurrent.attempts || 0) + 1;
+      if (result.delivered > 0) {
+        latestList[latestIdx] = {
+          ...latestCurrent,
+          status: 'Sent',
+          attempts,
+          sentAt: nowIso,
+          lastError: undefined,
+          updatedAt: nowIso,
+        };
+        await DemoSession.findByIdAndUpdate(demoSessionId, { reminderNotifications: latestList });
+        serverCache.clearPattern('demo_sessions_');
+        return true;
+      }
+
       latestList[latestIdx] = {
-        ...latestList[latestIdx],
-        status: 'Sent',
+        ...latestCurrent,
+        status: 'Failed',
         attempts,
-        sentAt: nowIso,
-        lastError: undefined,
+        lastError: result.error || 'No push subscription or delivery failed',
         updatedAt: nowIso,
       };
       await DemoSession.findByIdAndUpdate(demoSessionId, { reminderNotifications: latestList });
       serverCache.clearPattern('demo_sessions_');
-      return true;
-    }
-
-    latestList[latestIdx] = {
-      ...latestList[latestIdx],
-      status: 'Failed',
-      attempts,
-      lastError: result.error || 'No push subscription or delivery failed',
-      updatedAt: nowIso,
-    };
-    await DemoSession.findByIdAndUpdate(demoSessionId, { reminderNotifications: latestList });
-    serverCache.clearPattern('demo_sessions_');
-    return false;
+      return false;
+    });
   } finally {
     inFlightDeliveries.delete(lockKey);
     const existingTimer = activeTimers.get(lockKey);
@@ -818,6 +869,46 @@ export async function deliverDemoReminder(demoSessionId: string, reminderId: str
       activeTimers.delete(lockKey);
     }
   }
+}
+
+/**
+ * Retries overdue active-window reminders for a user as soon as they subscribe on a device.
+ */
+export async function deliverOverdueRemindersForUser(userId: string): Promise<number> {
+  const activeDemos = await DemoSession.find({
+    status: { $nin: ['Cancelled', 'Completed'] },
+  }).lean();
+
+  const nowMs = Date.now();
+  const candidateDeliveries: Array<{ demoId: string; reminderId: string }> = [];
+
+  for (const demo of activeDemos) {
+    const reminders: DemoReminderRecord[] = Array.isArray(demo.reminderNotifications)
+      ? demo.reminderNotifications
+      : [];
+    for (const rec of reminders) {
+      if (String(rec.recipientUserId) !== String(userId)) continue;
+      const isRetriableFailed =
+        rec.status === 'Failed' &&
+        String(rec.lastError || '').includes('No active browser push subscription');
+      if (rec.status !== 'Pending' && !isRetriableFailed) continue;
+
+      const scheduledMs = new Date(rec.scheduledFor).getTime();
+      const demoStartMs = new Date(rec.demoStartUtc).getTime();
+      if (!isNaN(scheduledMs) && !isNaN(demoStartMs) && scheduledMs <= nowMs && demoStartMs > nowMs) {
+        candidateDeliveries.push({ demoId: String(demo._id), reminderId: rec.id });
+      }
+    }
+  }
+
+  let deliveredCount = 0;
+  for (const item of candidateDeliveries) {
+    const ok = await deliverDemoReminder(item.demoId, item.reminderId, {
+      allowRetryOnMissingSubscription: true,
+    });
+    if (ok) deliveredCount += 1;
+  }
+  return deliveredCount;
 }
 
 function isPrimarySchedulerWorker(): boolean {
@@ -833,161 +924,163 @@ export async function syncDemoReminderNotifications(
 ): Promise<DemoReminderRecord[]> {
   if (!demoSession?._id) return [];
   const demoId = String(demoSession._id);
-  const existingList: DemoReminderRecord[] = Array.isArray(demoSession.reminderNotifications)
-    ? demoSession.reminderNotifications.map((r: DemoReminderRecord) => ({ ...r }))
-    : [];
+  return withDemoLock(demoId, async () => {
+    const existingList: DemoReminderRecord[] = Array.isArray(demoSession.reminderNotifications)
+      ? demoSession.reminderNotifications.map((r: DemoReminderRecord) => ({ ...r }))
+      : [];
 
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const statusNormalized = String(demoSession.status || 'Scheduled').trim().toLowerCase();
-  const parsed = parseDemoDateTimeKolkata(demoSession.date, demoSession.startTime, demoSession.endTime);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const statusNormalized = String(demoSession.status || 'Scheduled').trim().toLowerCase();
+    const parsed = parseDemoDateTimeKolkata(demoSession.date, demoSession.startTime, demoSession.endTime);
 
-  const shouldCancelAll =
-    Boolean(options?.cancelReason) ||
-    INACTIVE_DEMO_STATUSES.has(statusNormalized) ||
-    !parsed ||
-    parsed.demoStartUtc.getTime() <= nowMs;
+    const shouldCancelAll =
+      Boolean(options?.cancelReason) ||
+      INACTIVE_DEMO_STATUSES.has(statusNormalized) ||
+      !parsed ||
+      parsed.demoStartUtc.getTime() <= nowMs;
 
-  let resolved: Awaited<ReturnType<typeof resolveDemoRecipients>> | null = null;
-  if (!shouldCancelAll) {
-    resolved = await resolveDemoRecipients(demoSession);
-  }
+    let resolved: Awaited<ReturnType<typeof resolveDemoRecipients>> | null = null;
+    if (!shouldCancelAll) {
+      resolved = await resolveDemoRecipients(demoSession);
+    }
 
-  const activeRecipients = resolved?.recipients || [];
-  if (shouldCancelAll || activeRecipients.length === 0) {
+    const activeRecipients = resolved?.recipients || [];
+    if (shouldCancelAll || activeRecipients.length === 0) {
+      let changed = false;
+      const cancelReason =
+        options?.cancelReason ||
+        (INACTIVE_DEMO_STATUSES.has(statusNormalized)
+          ? `Demo marked as ${demoSession.status}`
+          : !parsed
+          ? 'Demo date or start time missing'
+          : parsed.demoStartUtc.getTime() <= nowMs
+          ? 'Demo start time already passed'
+          : 'No teacher assigned to demo session');
+
+      const cancelledList = existingList.map((rec) => {
+        if (rec.status === 'Pending') {
+          changed = true;
+          return {
+            ...rec,
+            status: 'Cancelled' as ReminderStatus,
+            cancelledAt: nowIso,
+            cancelReason,
+            updatedAt: nowIso,
+          };
+        }
+        return rec;
+      });
+
+      clearTimersForDemo(demoId);
+      if (changed) {
+        await DemoSession.findByIdAndUpdate(demoId, { reminderNotifications: cancelledList });
+      }
+      return cancelledList;
+    }
+
+    const demoStartUtcIso = parsed!.demoStartUtc.toISOString();
+    const scheduledForIso = parsed!.scheduledFor.toISOString();
+    const studentName = String(demoSession.studentName || 'Student').trim();
+    const subject = String(demoSession.subject || 'Demo Session').trim();
+    const teacherId = resolved!.teacherId;
+    const teacherName = resolved!.teacherName;
+    const salesExecutive = resolved!.salesExecutive;
+
+    const desiredByDedupeKey = new Map<string, ResolvedRecipient>();
+    for (const recipient of activeRecipients) {
+      const key = `${demoId}:${recipient.userId}:${demoStartUtcIso}`;
+      desiredByDedupeKey.set(key, recipient);
+    }
+
     let changed = false;
-    const cancelReason =
-      options?.cancelReason ||
-      (INACTIVE_DEMO_STATUSES.has(statusNormalized)
-        ? `Demo marked as ${demoSession.status}`
-        : !parsed
-        ? 'Demo date or start time missing'
-        : parsed.demoStartUtc.getTime() <= nowMs
-        ? 'Demo start time already passed'
-        : 'No teacher assigned to demo session');
-
-    const cancelledList = existingList.map((rec) => {
-      if (rec.status === 'Pending') {
+    const updatedList: DemoReminderRecord[] = existingList.map((rec) => {
+      if (rec.status === 'Pending' && !desiredByDedupeKey.has(rec.dedupeKey)) {
         changed = true;
+        const oldTimerKey = timerKey(demoId, rec.id);
+        const timer = activeTimers.get(oldTimerKey);
+        if (timer) {
+          clearTimeout(timer);
+          activeTimers.delete(oldTimerKey);
+        }
         return {
           ...rec,
           status: 'Cancelled' as ReminderStatus,
           cancelledAt: nowIso,
-          cancelReason,
+          cancelReason: 'Demo rescheduled or assignment updated',
           updatedAt: nowIso,
         };
       }
+
+      if (rec.status === 'Pending' && desiredByDedupeKey.has(rec.dedupeKey)) {
+        const needsMetadataUpdate =
+          rec.studentName !== studentName ||
+          rec.subject !== subject ||
+          rec.teacherName !== teacherName ||
+          rec.salesExecutive !== salesExecutive ||
+          rec.demoEndTime !== parsed!.endTime24;
+        if (needsMetadataUpdate) {
+          changed = true;
+          return {
+            ...rec,
+            studentName,
+            subject,
+            teacherName,
+            salesExecutive,
+            demoEndTime: parsed!.endTime24,
+            updatedAt: nowIso,
+          };
+        }
+      }
+
       return rec;
     });
 
-    clearTimersForDemo(demoId);
-    if (changed) {
-      await DemoSession.findByIdAndUpdate(demoId, { reminderNotifications: cancelledList });
-    }
-    return cancelledList;
-  }
+    for (const [dedupeKey, recipient] of desiredByDedupeKey.entries()) {
+      const alreadyActiveOrDelivered = updatedList.some(
+        (rec) => rec.dedupeKey === dedupeKey && (rec.status === 'Pending' || rec.status === 'Sent')
+      );
+      if (alreadyActiveOrDelivered) continue;
 
-  const demoStartUtcIso = parsed!.demoStartUtc.toISOString();
-  const scheduledForIso = parsed!.scheduledFor.toISOString();
-  const studentName = String(demoSession.studentName || 'Student').trim();
-  const subject = String(demoSession.subject || 'Demo Session').trim();
-  const teacherId = resolved!.teacherId;
-  const teacherName = resolved!.teacherName;
-  const salesExecutive = resolved!.salesExecutive;
-
-  const desiredByDedupeKey = new Map<string, ResolvedRecipient>();
-  for (const recipient of activeRecipients) {
-    const key = `${demoId}:${recipient.userId}:${demoStartUtcIso}`;
-    desiredByDedupeKey.set(key, recipient);
-  }
-
-  let changed = false;
-  const updatedList: DemoReminderRecord[] = existingList.map((rec) => {
-    if (rec.status === 'Pending' && !desiredByDedupeKey.has(rec.dedupeKey)) {
       changed = true;
-      const oldTimerKey = timerKey(demoId, rec.id);
-      const timer = activeTimers.get(oldTimerKey);
-      if (timer) {
-        clearTimeout(timer);
-        activeTimers.delete(oldTimerKey);
-      }
-      return {
-        ...rec,
-        status: 'Cancelled' as ReminderStatus,
-        cancelledAt: nowIso,
-        cancelReason: 'Demo rescheduled or assignment updated',
+      updatedList.push({
+        id: crypto.randomUUID(),
+        dedupeKey,
+        demoSessionId: demoId,
+        recipientUserId: recipient.userId,
+        recipientName: recipient.name,
+        recipientRole: recipient.role,
+        teacherId,
+        teacherName,
+        salesExecutive,
+        studentName,
+        subject,
+        demoDate: parsed!.dateStr,
+        demoStartTime: parsed!.startTime24,
+        demoEndTime: parsed!.endTime24,
+        demoStartUtc: demoStartUtcIso,
+        scheduledFor: scheduledForIso,
+        status: 'Pending',
+        attempts: 0,
+        createdAt: nowIso,
         updatedAt: nowIso,
-      };
+      });
     }
 
-    if (rec.status === 'Pending' && desiredByDedupeKey.has(rec.dedupeKey)) {
-      const needsMetadataUpdate =
-        rec.studentName !== studentName ||
-        rec.subject !== subject ||
-        rec.teacherName !== teacherName ||
-        rec.salesExecutive !== salesExecutive ||
-        rec.demoEndTime !== parsed!.endTime24;
-      if (needsMetadataUpdate) {
-        changed = true;
-        return {
-          ...rec,
-          studentName,
-          subject,
-          teacherName,
-          salesExecutive,
-          demoEndTime: parsed!.endTime24,
-          updatedAt: nowIso,
-        };
+    if (changed) {
+      await DemoSession.findByIdAndUpdate(demoId, { reminderNotifications: updatedList });
+    }
+
+    if (options?.armTimers !== false && isPrimarySchedulerWorker()) {
+      for (const rec of updatedList) {
+        if (rec.status === 'Pending') {
+          scheduleReminderTimer(rec);
+        }
       }
     }
 
-    return rec;
+    return updatedList;
   });
-
-  for (const [dedupeKey, recipient] of desiredByDedupeKey.entries()) {
-    const alreadyActiveOrDelivered = updatedList.some(
-      (rec) => rec.dedupeKey === dedupeKey && (rec.status === 'Pending' || rec.status === 'Sent')
-    );
-    if (alreadyActiveOrDelivered) continue;
-
-    changed = true;
-    updatedList.push({
-      id: crypto.randomUUID(),
-      dedupeKey,
-      demoSessionId: demoId,
-      recipientUserId: recipient.userId,
-      recipientName: recipient.name,
-      recipientRole: recipient.role,
-      teacherId,
-      teacherName,
-      salesExecutive,
-      studentName,
-      subject,
-      demoDate: parsed!.dateStr,
-      demoStartTime: parsed!.startTime24,
-      demoEndTime: parsed!.endTime24,
-      demoStartUtc: demoStartUtcIso,
-      scheduledFor: scheduledForIso,
-      status: 'Pending',
-      attempts: 0,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    });
-  }
-
-  if (changed) {
-    await DemoSession.findByIdAndUpdate(demoId, { reminderNotifications: updatedList });
-  }
-
-  if (options?.armTimers !== false && isPrimarySchedulerWorker()) {
-    for (const rec of updatedList) {
-      if (rec.status === 'Pending') {
-        scheduleReminderTimer(rec);
-      }
-    }
-  }
-
-  return updatedList;
 }
 
 /**
@@ -1013,48 +1106,86 @@ export async function sweepPendingDemoReminders(): Promise<void> {
   if (sweepInFlight) return;
   sweepInFlight = true;
   try {
-    const activeDemos = await DemoSession.find({
-      status: { $nin: ['Cancelled', 'Completed'] },
-    }).lean();
+    const [activeDemos, allUsers] = await Promise.all([
+      DemoSession.find({
+        status: { $nin: ['Cancelled', 'Completed'] },
+      }).lean(),
+      User.find({}),
+    ]);
+
+    const usersWithSubs = new Set<string>(
+      allUsers
+        .filter((u) => Array.isArray(u.pushSubscriptions) && u.pushSubscriptions.some(isValidPushSubscription))
+        .map((u) => String(u._id))
+    );
 
     const nowMs = Date.now();
+    const dueDeliveries: Array<{ demoId: string; reminderId: string; retryMissingSub: boolean }> = [];
+
     for (const demo of activeDemos) {
+      const demoId = String(demo._id);
       const reminders: DemoReminderRecord[] = Array.isArray(demo.reminderNotifications)
         ? demo.reminderNotifications
         : [];
       if (reminders.length === 0) continue;
 
       const parsed = parseDemoDateTimeKolkata(demo.date, demo.startTime, demo.endTime);
-      let needsCancelSave = false;
-      const nextList = reminders.map((rec) => {
-        if (rec.status !== 'Pending') return rec;
 
-        const demoStartMs = new Date(rec.demoStartUtc).getTime();
-        if (!parsed || isNaN(demoStartMs) || demoStartMs <= nowMs) {
-          needsCancelSave = true;
-          return {
-            ...rec,
-            status: 'Cancelled' as ReminderStatus,
-            cancelledAt: new Date(nowMs).toISOString(),
-            cancelReason: 'Demo start time already passed',
-            updatedAt: new Date(nowMs).toISOString(),
-          };
-        }
+      await withDemoLock(demoId, async () => {
+        const latestDemo = await DemoSession.findById(demoId);
+        const currentList: DemoReminderRecord[] = Array.isArray(latestDemo?.reminderNotifications)
+          ? latestDemo.reminderNotifications
+          : reminders;
 
-        const scheduledMs = new Date(rec.scheduledFor).getTime();
-        if (!isNaN(scheduledMs) && scheduledMs <= nowMs) {
-          deliverDemoReminder(String(demo._id), rec.id).catch((err) => {
-            console.error('[WebPush] Sweep reminder delivery error:', err?.message || err);
-          });
-        } else {
-          scheduleReminderTimer(rec);
+        let needsCancelSave = false;
+        const nextList = currentList.map((rec) => {
+          const isMissingSubFailed =
+            rec.status === 'Failed' &&
+            String(rec.lastError || '').includes('No active browser push subscription');
+
+          if (rec.status !== 'Pending' && !isMissingSubFailed) return rec;
+
+          const demoStartMs = new Date(rec.demoStartUtc).getTime();
+          if (!parsed || isNaN(demoStartMs) || demoStartMs <= nowMs) {
+            if (rec.status === 'Pending') {
+              needsCancelSave = true;
+              return {
+                ...rec,
+                status: 'Cancelled' as ReminderStatus,
+                cancelledAt: new Date(nowMs).toISOString(),
+                cancelReason: 'Demo start time already passed',
+                updatedAt: new Date(nowMs).toISOString(),
+              };
+            }
+            return rec;
+          }
+
+          const scheduledMs = new Date(rec.scheduledFor).getTime();
+          if (!isNaN(scheduledMs) && scheduledMs <= nowMs) {
+            if (rec.status === 'Pending') {
+              dueDeliveries.push({ demoId, reminderId: rec.id, retryMissingSub: false });
+            } else if (isMissingSubFailed && usersWithSubs.has(String(rec.recipientUserId))) {
+              // User has since subscribed on a browser; automatically retry delivery before demo start
+              dueDeliveries.push({ demoId, reminderId: rec.id, retryMissingSub: true });
+            }
+          } else if (rec.status === 'Pending') {
+            scheduleReminderTimer(rec);
+          }
+          return rec;
+        });
+
+        if (needsCancelSave) {
+          await DemoSession.findByIdAndUpdate(demoId, { reminderNotifications: nextList });
         }
-        return rec;
       });
+    }
 
-      if (needsCancelSave) {
-        await DemoSession.findByIdAndUpdate(String(demo._id), { reminderNotifications: nextList });
-      }
+    for (const item of dueDeliveries) {
+      await deliverDemoReminder(item.demoId, item.reminderId, {
+        allowRetryOnMissingSubscription: item.retryMissingSub,
+      }).catch((err) => {
+        console.error('[WebPush] Sweep reminder delivery error:', err?.message || err);
+      });
     }
   } catch (err: any) {
     console.error('[WebPush] Sweep error:', err?.message || err);

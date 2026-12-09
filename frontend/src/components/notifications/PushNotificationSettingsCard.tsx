@@ -1,10 +1,12 @@
 "use client";
 
 import { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Bell, BellOff, BellRing, CheckCircle2, AlertCircle, Send } from "lucide-react";
 import { usePushStore } from "@/store/pushStore";
 
 export default function PushNotificationSettingsCard() {
+  const queryClient = useQueryClient();
   const {
     isSupported,
     unsupportedReason,
@@ -76,7 +78,12 @@ export default function PushNotificationSettingsCard() {
             {!isSubscribed ? (
               <button
                 type="button"
-                onClick={() => subscribe()}
+                onClick={async () => {
+                  const ok = await subscribe();
+                  if (ok) {
+                    queryClient.invalidateQueries({ queryKey: ["demo-reminder-notifications"] });
+                  }
+                }}
                 disabled={isLoading || permission === "denied"}
                 className="px-4 py-2.5 brand-gradient text-black font-semibold rounded-xl text-sm hover:opacity-90 transition-opacity disabled:opacity-50 flex items-center gap-2 min-h-[42px]"
               >
