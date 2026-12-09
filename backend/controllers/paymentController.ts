@@ -1506,23 +1506,39 @@ export const getDemoSessionPayment = async (req: Request, res: Response): Promis
   }
 };
 
-// @desc    Get real-time payment notifications for system panel
+// @desc    Get real-time payment notifications for system panel (Admin sees all; Sales Person sees only assigned)
 // @route   GET /payments/notifications
-// @access  Private
-export const getPaymentNotifications = async (_req: Request, res: Response): Promise<void> => {
+// @access  Private (Admin, Super Admin, Sales Person)
+export const getPaymentNotifications = async (req: Request, res: Response): Promise<void> => {
   try {
-    const cacheKey = 'payments_notifications';
+    const reqUser = (req as any).user;
+    const role = String(reqUser?.role || '');
+    const isAdminRole = role === 'Admin' || role === 'Super Admin';
+    const isSalesRole = role === 'Sales Person';
+
+    if (!isAdminRole && !isSalesRole) {
+      res.status(403).json({ message: 'Forbidden: Only Admin and assigned Sales Person can view payment notifications' });
+      return;
+    }
+
+    const userId = String(reqUser?._id || '');
+    const userNameNormalized = String(reqUser?.name || '').trim().toLowerCase();
+    const cacheKey = isAdminRole
+      ? 'payments_notifications_admin'
+      : `payments_notifications_sales_${userId || userNameNormalized}`;
+
     const cached = serverCache.get(cacheKey);
     if (cached) {
       res.json(cached);
       return;
     }
 
-    const [rawPayments, students, batches, completedSchedules] = await Promise.all([
+    const [rawPayments, students, batches, completedSchedules, demoSessions] = await Promise.all([
       Payment.safeFind({}),
-      Student.find({}).select('_id name batch payment'),
+      Student.find({}).select('_id name batch payment email mobileNumber phone salesExecutive'),
       Batch.find({}).select('_id subject name numberOfSessions preCompletedClasses'),
       Schedule.find({ status: 'Completed' }).select('_id batch status'),
+      DemoSession.find({}).select('_id studentName studentEmail phoneNumber salesExecutive salesPerson'),
     ]);
 
     const batchCompletedCount = new Map<string, number>();
@@ -1539,6 +1555,23 @@ export const getPaymentNotifications = async (_req: Request, res: Response): Pro
     const batchMap = new Map<string, any>();
     for (const b of batches) batchMap.set(b._id.toString(), b);
 
+    const demoByIdMap = new Map<string, any>();
+    const demoSalesByEmail = new Map<string, { name: string; userId?: string }>();
+    const demoSalesByPhone = new Map<string, { name: string; userId?: string }>();
+    const demoSalesByName = new Map<string, { name: string; userId?: string }>();
+
+    for (const ds of demoSessions) {
+      if (ds._id) demoByIdMap.set(ds._id.toString(), ds);
+      const sName = String(ds.salesExecutive || '').trim();
+      const spId = ds.salesPerson?._id ? ds.salesPerson._id.toString() : ds.salesPerson ? String(ds.salesPerson) : undefined;
+      if (sName || spId) {
+        const ref = { name: sName, userId: spId };
+        if (ds.studentEmail) demoSalesByEmail.set(String(ds.studentEmail).trim().toLowerCase(), ref);
+        if (ds.phoneNumber) demoSalesByPhone.set(String(ds.phoneNumber).trim(), ref);
+        if (ds.studentName) demoSalesByName.set(String(ds.studentName).trim().toLowerCase(), ref);
+      }
+    }
+
     // Merge student.payment
     const allPaymentsMap = new Map<string, any>();
     for (const p of rawPayments) {
@@ -1547,7 +1580,7 @@ export const getPaymentNotifications = async (_req: Request, res: Response): Pro
     }
     for (const s of students) {
       if (s.payment && !allPaymentsMap.has(s._id.toString())) {
-        allPaymentsMap.set(s._id.toString(), s.payment);
+        allPaymentsMap.set(s._id.toString(), { ...s.payment, student: s.payment.student || s._id });
       }
     }
 
@@ -1559,6 +1592,40 @@ export const getPaymentNotifications = async (_req: Request, res: Response): Pro
 
       const sId = p.student?._id ? p.student._id.toString() : (p.student ? p.student.toString() : '');
       const student = studentMap.get(sId);
+      const demoId = p.demoSession?._id ? p.demoSession._id.toString() : (p.demoSession ? String(p.demoSession) : '');
+      const linkedDemo = demoId ? demoByIdMap.get(demoId) : null;
+
+      // Resolve assigned salesperson for strict Sales Person visibility filtering
+      const directSalesName = String(p.salesExecutive || p.closedBy || '').trim();
+      const rawSalesExec =
+        directSalesName && directSalesName.toLowerCase() !== 'unassigned'
+          ? directSalesName
+          : String(linkedDemo?.salesExecutive || '').trim() ||
+            String(student?.salesExecutive || '').trim() ||
+            (student?.email && demoSalesByEmail.get(String(student.email).trim().toLowerCase())?.name) ||
+            (student?.mobileNumber && demoSalesByPhone.get(String(student.mobileNumber).trim())?.name) ||
+            (student?.phone && demoSalesByPhone.get(String(student.phone).trim())?.name) ||
+            (student?.name && demoSalesByName.get(String(student.name).trim().toLowerCase())?.name) ||
+            '';
+
+      const salesPersonId =
+        (p.salesPerson?._id ? String(p.salesPerson._id) : p.salesPerson ? String(p.salesPerson) : '') ||
+        (linkedDemo?.salesPerson?._id ? String(linkedDemo.salesPerson._id) : linkedDemo?.salesPerson ? String(linkedDemo.salesPerson) : '') ||
+        (student?.email && demoSalesByEmail.get(String(student.email).trim().toLowerCase())?.userId) ||
+        (student?.mobileNumber && demoSalesByPhone.get(String(student.mobileNumber).trim())?.userId) ||
+        (student?.name && demoSalesByName.get(String(student.name).trim().toLowerCase())?.userId) ||
+        '';
+
+      if (isSalesRole) {
+        const matchesByName = Boolean(
+          userNameNormalized && rawSalesExec && rawSalesExec.trim().toLowerCase() === userNameNormalized
+        );
+        const matchesById = Boolean(userId && salesPersonId && salesPersonId === userId);
+        if (!matchesByName && !matchesById) {
+          continue;
+        }
+      }
+
       const bId = p.batch?._id ? p.batch._id.toString() : (p.batch ? p.batch.toString() : (student?.batch?._id || student?.batch));
       const batch = batchMap.get(bId);
 
@@ -1578,6 +1645,7 @@ export const getPaymentNotifications = async (_req: Request, res: Response): Pro
 
       const studentName = student?.name || p.studentName || 'Student';
       const courseName = batch?.subject || batch?.name || p.courseName || 'Course';
+      const assignedSalesperson = rawSalesExec || 'Unassigned';
 
       if (status === 'Due' || status === 'Overdue') {
         notifications.push({
@@ -1586,6 +1654,7 @@ export const getPaymentNotifications = async (_req: Request, res: Response): Pro
           studentId: sId,
           studentName,
           courseName,
+          salesExecutive: assignedSalesperson,
           type: 'due',
           severity: status === 'Overdue' ? 'error' : 'warning',
           title: status === 'Overdue' ? 'Payment Overdue' : 'Payment Due',
@@ -1603,6 +1672,7 @@ export const getPaymentNotifications = async (_req: Request, res: Response): Pro
           studentId: sId,
           studentName,
           courseName,
+          salesExecutive: assignedSalesperson,
           type: 'upcoming',
           severity: 'info',
           title: 'Upcoming Payment Reminder',

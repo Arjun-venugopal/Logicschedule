@@ -56,8 +56,8 @@ export function NotificationDropdown() {
   const queryClient = useQueryClient();
   const currentUser = useAuthStore((s) => s.user);
   const [isOpen, setIsOpen] = useState(false);
-  const { isAdmin } = usePermissions();
-  const canPollPayments = isAdmin;
+  const { isTeacher, isAdmin, isSalesPerson } = usePermissions();
+  const canPollPayments = isAdmin || isSalesPerson;
   const [activeTab, setActiveTab] = useState<"all" | "demos" | "due" | "upcoming">(canPollPayments ? "all" : "demos");
   const [selectedPaymentForRecord, setSelectedPaymentForRecord] = useState<any>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
@@ -80,18 +80,19 @@ export function NotificationDropdown() {
   }, [syncPushState]);
 
   const { data: paymentData, isLoading: isLoadingPayments } = useQuery({
-    queryKey: ["payment-notifications"],
+    queryKey: ["payment-notifications", currentUser?._id, currentUser?.role],
     queryFn: async () => (await api.get("/payments/notifications")).data,
-    enabled: canPollPayments,
+    enabled: canPollPayments && Boolean(currentUser?._id),
     staleTime: 25_000,
-    refetchInterval: canPollPayments ? 30_000 : false,
+    refetchInterval: canPollPayments && Boolean(currentUser?._id) ? 30_000 : false,
   });
 
   const { data: reminderData, isLoading: isLoadingReminders } = useQuery<{ reminders: DemoReminderItem[] }>({
-    queryKey: ["demo-reminder-notifications"],
+    queryKey: ["demo-reminder-notifications", currentUser?._id],
     queryFn: async () => (await api.get("/notifications/demo-reminders")).data,
+    enabled: Boolean(currentUser?._id),
     staleTime: 15_000,
-    refetchInterval: 30_000,
+    refetchInterval: Boolean(currentUser?._id) ? 30_000 : false,
   });
 
   const paymentNotifications = canPollPayments ? paymentData?.notifications || [] : [];
@@ -130,16 +131,15 @@ export function NotificationDropdown() {
   const badgeCount = totalPaymentCount + pendingDemoCount;
   const isLoading = (canPollPayments && isLoadingPayments) || isLoadingReminders;
 
-  const effectiveTab = canPollPayments ? activeTab : "demos";
-  const showDemos = effectiveTab === "all" || effectiveTab === "demos";
-  const shownPayments = canPollPayments
-    ? effectiveTab === "due"
-      ? dueNotifications
-      : effectiveTab === "upcoming"
-      ? upcomingNotifications
-      : effectiveTab === "all"
-      ? paymentNotifications
-      : []
+  const showDemos = !canPollPayments || activeTab === "all" || activeTab === "demos";
+  const shownPayments = !canPollPayments
+    ? []
+    : activeTab === "due"
+    ? dueNotifications
+    : activeTab === "upcoming"
+    ? upcomingNotifications
+    : activeTab === "all"
+    ? paymentNotifications
     : [];
 
   return (
@@ -181,7 +181,7 @@ export function NotificationDropdown() {
               <div className="flex items-center gap-2">
                 <Bell className="w-4 h-4 text-amber-400" />
                 <h3 className="text-sm font-bold text-white">
-                  {canPollPayments ? "System Notifications" : "Demo Reminder Alerts"}
+                  {isTeacher ? "Demo Reminder Alerts" : "System Notifications"}
                 </h3>
                 {badgeCount > 0 && (
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/10 text-amber-400 border border-amber-500/20">
@@ -312,9 +312,9 @@ export function NotificationDropdown() {
                   <CheckCircle className="w-8 h-8 mx-auto mb-2 text-neutral-600" />
                   <p className="text-xs font-semibold text-neutral-400">All caught up!</p>
                   <p className="text-[11px] text-neutral-600 mt-0.5">
-                    {canPollPayments
-                      ? "No demo reminders or pending fee notifications right now."
-                      : "No demo reminders scheduled or recorded yet."}
+                    {isTeacher
+                      ? "No demo reminders scheduled or recorded yet."
+                      : "No demo reminders or pending fee notifications right now."}
                   </p>
                 </div>
               ) : (
@@ -436,6 +436,11 @@ export function NotificationDropdown() {
                           <p className="text-neutral-400 text-[11px]">
                             Course: <span className="text-white">{item.courseName}</span>
                           </p>
+                          {item.salesExecutive && (
+                            <p className="text-neutral-400 text-[11px]">
+                              Salesperson: <span className="text-white">{item.salesExecutive}</span>
+                            </p>
+                          )}
                           <p className="text-neutral-400 text-[11px]">
                             Classes Completed: <span className="text-white font-semibold">{item.classesCompleted} / {item.assignedClasses}</span>
                           </p>
