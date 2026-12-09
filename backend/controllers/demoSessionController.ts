@@ -9,6 +9,10 @@ import RecycleBin from '../models/RecycleBin';
 import { findExistingStudent, syncStudentBatchSchedules } from './studentController';
 import { checkTeacherConflict, getKolkataNow, formatDateToYYYYMMDD } from '../utils/scheduleHelper';
 import { serverCache, deleteDiskCache } from '../utils/cache';
+import {
+  syncDemoReminderNotifications,
+  cancelDemoReminderNotificationsForDelete,
+} from '../utils/pushService';
 
 // @desc    Get all demo sessions
 // @route   GET /demo-sessions
@@ -622,6 +626,7 @@ export const createDemoSession = async (req: any, res: Response): Promise<void> 
         });
 
         await provisionBatchAndStudentForDemo(sessionDoc);
+        sessionDoc.reminderNotifications = await syncDemoReminderNotifications(sessionDoc);
         const populated = await sessionDoc.populate('teacher', 'name email status availability');
         createdSessions.push(populated);
       }
@@ -679,6 +684,7 @@ export const createDemoSession = async (req: any, res: Response): Promise<void> 
     });
 
     await provisionBatchAndStudentForDemo(demoSession);
+    demoSession.reminderNotifications = await syncDemoReminderNotifications(demoSession);
 
     const populated = await demoSession.populate('teacher', 'name email status availability');
 
@@ -991,6 +997,7 @@ export const updateDemoSession = async (req: any, res: Response): Promise<void> 
       }
     }
 
+    updated.reminderNotifications = await syncDemoReminderNotifications(updated);
     const populated = await updated.populate('teacher', 'name email status availability');
 
     // Mask fee details for response
@@ -1030,6 +1037,8 @@ export const deleteDemoSession = async (req: any, res: Response): Promise<void> 
         res.status(403).json({ message: 'Not authorized to delete this demo session' });
         return;
       }
+
+      await cancelDemoReminderNotificationsForDelete(demoSession);
 
       await RecycleBin.addToBin({
         entityType: 'demoSession',

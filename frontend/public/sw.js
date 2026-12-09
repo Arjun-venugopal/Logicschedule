@@ -21,8 +21,23 @@ const PRECACHE_ASSETS = [
   '/icons/apple-touch-icon.png'
 ];
 
-// Install: precache core app shell and offline page
+const isLocalDevHost = () => {
+  const h = self.location.hostname;
+  return (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h.startsWith('192.168.') ||
+    h.startsWith('10.') ||
+    h.endsWith('.local')
+  );
+};
+
+// Install: precache core app shell and offline page (skip cache poisoning in local dev)
 self.addEventListener('install', (event) => {
+  if (isLocalDevHost()) {
+    event.waitUntil(self.skipWaiting());
+    return;
+  }
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
       return cache.addAll(PRECACHE_ASSETS).catch((err) => {
@@ -36,10 +51,11 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) => {
+      const localDev = isLocalDevHost();
       return Promise.all(
         keys.map((key) => {
-          if (key !== CACHE_NAME) {
-            console.log('[PWA Service Worker] Purging old cache:', key);
+          if (localDev || key !== CACHE_NAME) {
+            console.log('[PWA Service Worker] Purging cache:', key);
             return caches.delete(key);
           }
         })
@@ -164,4 +180,87 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
   }
+});
+
+// Web Push listener: delivers demo reminder notifications even when the PWA window is closed
+self.addEventListener('push', (event) => {
+  let payload = {
+    title: 'Upcoming Demo Session in 1 Hour',
+    body: 'You have an upcoming demo session in one hour. Please be ready.',
+    icon: '/icons/icon-192x192.png',
+    badge: '/icons/icon-72x72.png',
+    tag: 'logicbox-demo-reminder',
+    requireInteraction: true,
+    data: {
+      url: '/dashboard/demo-sessions',
+    },
+  };
+
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      payload = {
+        ...payload,
+        ...parsed,
+        data: {
+          ...(payload.data || {}),
+          ...(parsed.data || {}),
+        },
+      };
+    } catch {
+      const text = event.data.text();
+      if (text) {
+        payload.body = text;
+      }
+    }
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: payload.icon || '/icons/icon-192x192.png',
+      badge: payload.badge || '/icons/icon-72x72.png',
+      tag: payload.tag || 'logicbox-demo-reminder',
+      renotify: false,
+      requireInteraction: payload.requireInteraction !== false,
+      data: payload.data || { url: '/dashboard/demo-sessions' },
+    })
+  );
+});
+
+// Notification click: focuses open PWA window or launches directly to demo details
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const notifData = event.notification.data || {};
+  const relativeUrl = notifData.url || '/dashboard/demo-sessions';
+  const targetUrl = new URL(relativeUrl, self.location.origin).href;
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
+      for (const client of clientList) {
+        if (!client.url || !client.url.startsWith(self.location.origin)) continue;
+        try {
+          const clientUrl = new URL(client.url);
+          if (clientUrl.pathname === '/dashboard/demo-sessions' && notifData.demoId) {
+            client.postMessage({
+              type: 'OPEN_DEMO_DETAILS',
+              demoId: notifData.demoId,
+              url: relativeUrl,
+            });
+            return client.focus();
+          }
+          if ('navigate' in client) {
+            await client.navigate(targetUrl);
+          }
+          return client.focus();
+        } catch {
+          // Fall through to openWindow
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
+  );
 });

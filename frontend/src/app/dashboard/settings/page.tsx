@@ -25,6 +25,7 @@ import {
   Palette
 } from "lucide-react";
 import { ThemeSegmentedControl } from "@/components/theme/ThemeToggle";
+import PushNotificationSettingsCard from "@/components/notifications/PushNotificationSettingsCard";
 
 interface Slot {
   startTime: string;
@@ -645,6 +646,9 @@ export default function SettingsPage() {
             </div>
           </div>
         )}
+
+        {/* Demo Reminder Push Notifications (All Roles) */}
+        <PushNotificationSettingsCard />
 
         {/* Appearance & Interface Theme (All Roles) */}
         <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 sm:p-6">

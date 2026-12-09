@@ -3,6 +3,8 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
 import { Download, WifiOff, RefreshCw, X, CheckCircle2, Share2, PlusSquare } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
+import { useAuthStore } from "@/store/authStore";
+import { usePushStore } from "@/store/pushStore";
 
 interface BeforeInstallPromptEvent extends Event {
   readonly platforms: string[];
@@ -45,6 +47,7 @@ export default function PwaProvider({ children }: { children: React.ReactNode })
   const [showBanner, setShowBanner] = useState(false);
   const [isIos, setIsIos] = useState(false);
   const [showIosGuide, setShowIosGuide] = useState(false);
+  const authToken = useAuthStore((state) => state.token);
 
   // 1. Check if user recently dismissed
   const isDismissed = useCallback(() => {
@@ -102,7 +105,10 @@ export default function PwaProvider({ children }: { children: React.ReactNode })
     const isIosDevice = /iphone|ipad|ipod/.test(userAgent);
     setIsIos(isIosDevice);
 
-    // Register Service Worker only in production and non-local environments
+    // Register Service Worker in secure contexts (production HTTPS and localhost dev) so Web Push works reliably
+    let handleControllerChange: (() => void) | null = null;
+    let registerOnLoad: (() => void) | null = null;
+
     if ("serviceWorker" in navigator) {
       const isDevHost =
         typeof window !== "undefined" &&
@@ -113,57 +119,65 @@ export default function PwaProvider({ children }: { children: React.ReactNode })
           window.location.hostname.endsWith(".local") ||
           process.env.NODE_ENV === "development");
 
-      if (isDevHost) {
-        // Automatically unregister active service workers and clear cache in development
-        // to prevent stale Webpack chunks from causing 'reading .call' runtime crashes
+      if (isDevHost && "caches" in window) {
+        caches.keys().then((keys) => {
+          keys.forEach((key) => caches.delete(key));
+        });
+      }
+
+      if (window.isSecureContext) {
+        const hadController = Boolean(navigator.serviceWorker.controller);
+
+        const registerServiceWorker = () => {
+          navigator.serviceWorker
+            .register("/sw.js")
+            .then((registration) => {
+              if (registration.waiting) {
+                setHasUpdate(true);
+              }
+
+              registration.addEventListener("updatefound", () => {
+                const newWorker = registration.installing;
+                if (newWorker) {
+                  newWorker.addEventListener("statechange", () => {
+                    if (newWorker.state === "installed" && navigator.serviceWorker.controller) {
+                      setHasUpdate(true);
+                    }
+                  });
+                }
+              });
+
+              usePushStore.getState().syncState();
+            })
+            .catch((error) => {
+              console.warn("[PWA] Service Worker registration failed:", error);
+            });
+        };
+
+        if (document.readyState === "complete") {
+          registerServiceWorker();
+        } else {
+          registerOnLoad = registerServiceWorker;
+          window.addEventListener("load", registerOnLoad);
+        }
+
+        // Reload only when an existing controller is replaced by an updated worker
+        let refreshing = false;
+        handleControllerChange = () => {
+          if (hadController && !refreshing) {
+            refreshing = true;
+            window.location.reload();
+          }
+        };
+        navigator.serviceWorker.addEventListener("controllerchange", handleControllerChange);
+      } else {
+        // Non-HTTPS LAN origin cannot host a Push/Cache SW safely
         navigator.serviceWorker.getRegistrations().then((registrations) => {
           for (const registration of registrations) {
             registration.unregister();
           }
         });
-        if ("caches" in window) {
-          caches.keys().then((keys) => {
-            keys.forEach((key) => caches.delete(key));
-          });
-        }
-        return;
       }
-
-      window.addEventListener("load", () => {
-        navigator.serviceWorker
-          .register("/sw.js")
-          .then((registration) => {
-            console.log("[PWA] Service Worker registered with scope:", registration.scope);
-
-            // Check if there is an updated worker waiting
-            if (registration.waiting) {
-              setHasUpdate(true);
-            }
-
-            registration.addEventListener("updatefound", () => {
-              const newWorker = registration.installing;
-              if (newWorker) {
-                newWorker.addEventListener("statechange", () => {
-                  if (newWorker.state === "installed" && navigator.serviceWorker.controller) {
-                    setHasUpdate(true);
-                  }
-                });
-              }
-            });
-          })
-          .catch((error) => {
-            console.warn("[PWA] Service Worker registration failed:", error);
-          });
-      });
-
-      // Reload when the waiting worker takes over
-      let refreshing = false;
-      navigator.serviceWorker.addEventListener("controllerchange", () => {
-        if (!refreshing) {
-          refreshing = true;
-          window.location.reload();
-        }
-      });
     }
 
     // Capture beforeinstallprompt
@@ -202,8 +216,19 @@ export default function PwaProvider({ children }: { children: React.ReactNode })
       window.removeEventListener("offline", handleOffline);
       window.removeEventListener("beforeinstallprompt", handleBeforeInstallPrompt);
       window.removeEventListener("appinstalled", handleAppInstalled);
+      if (registerOnLoad) {
+        window.removeEventListener("load", registerOnLoad);
+      }
+      if (handleControllerChange && "serviceWorker" in navigator) {
+        navigator.serviceWorker.removeEventListener("controllerchange", handleControllerChange);
+      }
     };
   }, [isDismissed]);
+
+  // Re-sync push subscription with backend whenever auth session changes
+  useEffect(() => {
+    usePushStore.getState().syncState();
+  }, [authToken]);
 
   // Prompt install function
   const promptInstall = useCallback(async () => {

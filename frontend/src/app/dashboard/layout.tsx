@@ -46,7 +46,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   };
 
   const { isTeacher, isAdmin, isSalesPerson, canRead: canAccess } = usePermissions();
-  const canSeePaymentNotifications = !isTeacher && (isAdmin || isSalesPerson || canAccess("payments") || canAccess("demoSessions"));
 
   const sessionSubItems = [
     {
@@ -523,7 +522,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             {/* Dual Theme Switcher (Dark Mode + Light Mode) */}
             <ThemeToggle />
 
-            {canSeePaymentNotifications && <NotificationDropdown />}
+            <NotificationDropdown />
           </div>
 
           {/* Expandable Mobile Search Dropdown */}

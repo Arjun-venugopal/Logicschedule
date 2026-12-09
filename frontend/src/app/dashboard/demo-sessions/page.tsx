@@ -2,7 +2,7 @@
 
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/axios";
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { format, parseISO, isSameDay, isSameWeek, isSameMonth, subMonths, addDays } from "date-fns";
 import { formatTime12h } from "@/lib/utils";
@@ -440,6 +440,66 @@ export default function DemoSessionsPage() {
       });
     }
   }, [isTeacher, user, teachers]);
+
+  const handledDeepLinkRef = useRef<string | null>(null);
+
+  // Open Demo Details modal when navigated from Web Push notification or notification dropdown
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const demoId = params.get("demoId");
+    if (demoId && demoSessions.length > 0 && handledDeepLinkRef.current !== demoId) {
+      const targetSession = demoSessions.find((s) => s._id === demoId);
+      if (targetSession) {
+        handledDeepLinkRef.current = demoId;
+        setActiveTab("sessions");
+        setViewingSession(targetSession);
+        const cleanUrl = `${window.location.pathname}${window.location.hash || ""}`;
+        window.history.replaceState({}, "", cleanUrl);
+      }
+    }
+  }, [demoSessions]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const openDemoById = (demoId: string) => {
+      if (!demoId) return;
+      const matched = demoSessions.find((s) => s._id === demoId);
+      if (matched) {
+        handledDeepLinkRef.current = demoId;
+        setActiveTab("sessions");
+        setViewingSession(matched);
+      } else {
+        handledDeepLinkRef.current = null;
+        window.history.replaceState({}, "", `/dashboard/demo-sessions?demoId=${encodeURIComponent(demoId)}`);
+        queryClient.invalidateQueries({ queryKey: ["demo-sessions"] });
+      }
+    };
+
+    const handleCustomOpen = (event: Event) => {
+      const demoId = (event as CustomEvent)?.detail?.demoId;
+      if (demoId) openDemoById(String(demoId));
+    };
+
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === "OPEN_DEMO_DETAILS" && event.data?.demoId) {
+        openDemoById(String(event.data.demoId));
+      }
+    };
+
+    window.addEventListener("logicbox:open-demo-details", handleCustomOpen);
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.addEventListener("message", handleSwMessage);
+    }
+
+    return () => {
+      window.removeEventListener("logicbox:open-demo-details", handleCustomOpen);
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.removeEventListener("message", handleSwMessage);
+      }
+    };
+  }, [demoSessions, queryClient]);
 
   const updateDemoMutation = useMutation({
     mutationFn: ({ id, data }: { id: string; data: Partial<DemoSessionForm> | any }) =>

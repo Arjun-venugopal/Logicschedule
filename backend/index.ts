@@ -96,7 +96,13 @@ import salesRoutes from './routes/salesRoutes';
 import demoReportRoutes from './routes/demoReportRoutes';
 import paymentRoutes from './routes/paymentRoutes';
 import recycleBinRoutes from './routes/recycleBinRoutes';
+import notificationRoutes from './routes/notificationRoutes';
 import { notFound, errorHandler } from './middleware/errorMiddleware';
+import {
+  initDemoReminderScheduler,
+  stopDemoReminderScheduler,
+  setPushSocketEmitter,
+} from './utils/pushService';
 
 app.use('/auth', authRoutes);
 app.use('/teachers', teacherRoutes);
@@ -111,6 +117,7 @@ app.use('/sales-people', salesRoutes);
 app.use('/demo-reports', demoReportRoutes);
 app.use('/payments', paymentRoutes);
 app.use('/bin', recycleBinRoutes);
+app.use('/notifications', notificationRoutes);
 
 app.get('/health', (_req, res) => {
   res.status(200).json({
@@ -159,6 +166,10 @@ const PORT = config.PORT;
 
 if (isSupabaseConfigured()) {
   connectSupabase();
+  setPushSocketEmitter((userId, event, payload) => {
+    io.to(`user:${userId}`).emit(event, payload);
+  });
+  initDemoReminderScheduler();
 } else {
   console.warn('⚠️  Supabase is not configured. Please set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in .env');
 }
@@ -175,6 +186,7 @@ httpServer.listen(PORT, () => {
 // Graceful shutdown handling
 const gracefulShutdown = (signal: string) => {
   console.log(`\n🛑 Received ${signal}. Starting graceful shutdown...`);
+  stopDemoReminderScheduler();
   httpServer.close(() => {
     console.log('✅ Closed HTTP and WebSocket servers. Clean exit.');
     process.exit(0);

@@ -31,6 +31,7 @@ export interface IUser {
   resetPasswordExpires?: any;
   failedLoginAttempts?: number;
   lockUntil?: any;
+  pushSubscriptions?: any[];
   createdAt?: any;
   updatedAt?: any;
   matchPassword?: (enteredPassword: string) => Promise<boolean>;
@@ -140,15 +141,47 @@ const User = {
     }
 
     const now = new Date().toISOString();
-    const cleanUpdate: any = { ...updateData, updatedAt: now };
-    delete cleanUpdate._id;
+    const rawUpdate: any = { ...updateData, updatedAt: now };
+    delete rawUpdate._id;
+
+    // Only real table columns in public.users may be sent at top level; extra fields stay in JSONB data
+    const VALID_USER_COLUMNS = new Set([
+      'name',
+      'email',
+      'password',
+      'role',
+      'mustChangePassword',
+      'permissions',
+      'isVerified',
+      'verificationToken',
+      'verificationExpires',
+      'resetPasswordToken',
+      'resetPasswordExpires',
+      'failedLoginAttempts',
+      'lockUntil',
+      'updatedAt',
+    ]);
+
+    const cleanUpdate: any = { updatedAt: now };
+    for (const key of Object.keys(rawUpdate)) {
+      if (VALID_USER_COLUMNS.has(key)) {
+        cleanUpdate[key] = rawUpdate[key];
+      }
+    }
+
     const existing = await User.findById(id);
     if (existing) {
-      const mergedData: any = { ...(existing as any), ...cleanUpdate };
+      const mergedData: any = { ...(existing as any), ...rawUpdate };
       delete mergedData.password;
+      delete mergedData.matchPassword;
+      delete mergedData.save;
       cleanUpdate.data = mergedData;
     }
-    await getSupabase().from('users').update(cleanUpdate).eq('_id', id);
+
+    const { error } = await getSupabase().from('users').update(cleanUpdate).eq('_id', id);
+    if (error) {
+      throw new Error(`Supabase update user error: ${error.message}`);
+    }
     serverCache.delete(`auth_user_${id}`);
   },
 

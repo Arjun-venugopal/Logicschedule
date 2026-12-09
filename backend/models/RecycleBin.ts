@@ -12,6 +12,7 @@ import DemoSlot from './DemoSlot';
 import DemoReport from './DemoReport';
 import Payment from './Payment';
 import User from './User';
+import { syncDemoReminderNotifications } from '../utils/pushService';
 
 export type BinEntityType =
   | 'student'
@@ -455,6 +456,7 @@ class RecycleBinModel {
         delete demoPayload.updatedAt;
 
         const restored = await DemoSession.create(demoPayload);
+        restored.reminderNotifications = await syncDemoReminderNotifications(restored);
         serverCache.clearPattern('demo_sessions_');
         serverCache.clearPattern('stats_');
         restoredEntity = restored;
