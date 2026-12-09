@@ -174,12 +174,7 @@ export async function generateSchedulesForBatch(
     await Schedule.deleteMany({ _id: { $in: staleIds } });
   }
 
-  // Generate calendar schedules starting strictly from Start Date forward (Requirements 3 & 4)
-  // 1. Never schedule classes before the batch Start Date.
-  // 2. Classes on or after Start Date whose scheduled date/time have passed become Completed up to neededCompleted.
-  // 3. Classes in the future (or once neededCompleted is satisfied) become Scheduled up to targetSessions.
-  const forwardCursor = new Date(cursor.getTime());
-  let forwardDaysScanned = 0;
+  const orderedCompletedSlots: Array<{ dateTime: number; dateKey: string; slotTiming: { startTime: string; endTime: string } }> = [];
   let completedCreated = 0;
   let scheduledCount = existingSchedules.filter((s: any) => {
     if (s.status !== 'Scheduled') return false;
@@ -188,8 +183,105 @@ export async function generateSchedulesForBatch(
   }).length;
   const maxScanDays = 400;
 
+  // Step 1: Gather needed Completed sessions (forward from past Start Date up to Today,
+  // then backfilling backward along assigned weekdays if fewer slots fit before Today)
+  if (neededCompleted > 0) {
+    const forwardCompleted: Array<{ dateTime: number; dateKey: string; slotTiming: { startTime: string; endTime: string } }> = [];
+    if (cursor.getTime() <= todayUtc.getTime()) {
+      const pastCursor = new Date(cursor.getTime());
+      let pastScanned = 0;
+      while (pastScanned < maxScanDays && forwardCompleted.length < neededCompleted) {
+        const dateKey = pastCursor.toISOString().split('T')[0];
+        if (dateKey > kolkata.todayStr) break;
+
+        if (selectedDayIndexes.has(pastCursor.getUTCDay())) {
+          const pTime = pastCursor.getTime();
+          if (!existingTimes.has(pTime)) {
+            const slotTiming = getSlotTimingForDay(batch, pTime);
+            const [sh, sm] = (slotTiming.startTime || '09:00').split(':').map(Number);
+            const slotMins = (sh || 0) * 60 + (sm || 0);
+            const isSlotPastOrNow =
+              dateKey < kolkata.todayStr ||
+              (dateKey === kolkata.todayStr && kolkata.currentTotalMinutes >= slotMins);
+
+            if (isSlotPastOrNow) {
+              forwardCompleted.push({ dateTime: pTime, dateKey, slotTiming });
+              existingTimes.add(pTime);
+            }
+          }
+        }
+        pastCursor.setUTCDate(pastCursor.getUTCDate() + 1);
+        pastScanned++;
+      }
+    }
+
+    const backfilledCompleted: Array<{ dateTime: number; dateKey: string; slotTiming: { startTime: string; endTime: string } }> = [];
+    const remainingToBackfill = neededCompleted - forwardCompleted.length;
+    if (remainingToBackfill > 0) {
+      const backAnchorMs = Math.min(cursor.getTime(), todayUtc.getTime());
+      const backCursor = new Date(backAnchorMs);
+      backCursor.setUTCDate(backCursor.getUTCDate() - 1);
+      let backScanned = 0;
+
+      while (backScanned < maxScanDays && backfilledCompleted.length < remainingToBackfill) {
+        if (selectedDayIndexes.has(backCursor.getUTCDay())) {
+          const bTime = backCursor.getTime();
+          if (!existingTimes.has(bTime)) {
+            const dateKey = backCursor.toISOString().split('T')[0];
+            const slotTiming = getSlotTimingForDay(batch, bTime);
+            backfilledCompleted.push({ dateTime: bTime, dateKey, slotTiming });
+            existingTimes.add(bTime);
+          }
+        }
+        backCursor.setUTCDate(backCursor.getUTCDate() - 1);
+        backScanned++;
+      }
+    }
+
+    orderedCompletedSlots.push(...backfilledCompleted.reverse(), ...forwardCompleted);
+
+    for (let idx = 0; idx < orderedCompletedSlots.length; idx++) {
+      const item = orderedCompletedSlots[idx];
+      const daySlots = teacherSlotsByDate.get(item.dateKey) || [];
+      const isConflict = checkIntervalConflict(daySlots, {
+        startTime: item.slotTiming.startTime,
+        endTime: item.slotTiming.endTime,
+      });
+
+      const completedSlot = {
+        _id: `sched_${_id}_${item.dateKey}_${(item.slotTiming.startTime || '09:00').replace(':', '')}`,
+        teacher: teacherId || undefined,
+        completedBy: teacherId || undefined,
+        completedByName: batchTeacherName || undefined,
+        batch: _id,
+        date: new Date(item.dateTime),
+        startTime: item.slotTiming.startTime,
+        endTime: item.slotTiming.endTime,
+        status: 'Completed',
+        sessionNumber: existingCompletedCount + idx + 1,
+        conflict: isConflict,
+        meetingLink: meetingLink || '',
+        notes: 'Auto-generated as Completed (Classes Already Completed)',
+        attendance: batchStudentIds.map((sId) => ({
+          studentId: sId,
+          isPresent: true,
+          date: new Date(item.dateTime),
+        })),
+      };
+
+      schedulesToCreate.push(completedSlot);
+      daySlots.push(completedSlot);
+      teacherSlotsByDate.set(item.dateKey, daySlots);
+      completedCreated++;
+    }
+  }
+
+  // Step 2: Generate Upcoming (Scheduled) sessions from max(Start Date, Today) forward
+  const forwardCursor = new Date(Math.max(cursor.getTime(), todayUtc.getTime()));
+  let forwardDaysScanned = 0;
+  const effectiveCompletedBase = Math.max(preCompletedClasses, existingCompletedCount + completedCreated);
+
   while (forwardDaysScanned < maxScanDays) {
-    const effectiveCompletedBase = Math.max(preCompletedClasses, existingCompletedCount + completedCreated);
     if (targetSessions > 0 && (effectiveCompletedBase + scheduledCount) >= targetSessions) {
       break;
     }
@@ -197,20 +289,7 @@ export async function generateSchedulesForBatch(
       break;
     }
 
-    // Once needed completed sessions are satisfied, jump forward to today if cursor was in the past
-    // so upcoming classes are scheduled strictly from today forward, never in the past!
-    if (completedCreated >= neededCompleted && forwardCursor.getTime() < todayUtc.getTime()) {
-      forwardCursor.setTime(todayUtc.getTime());
-    }
-
     const dateKey = forwardCursor.toISOString().split('T')[0];
-
-    // If date is in the past and needed completed classes are already satisfied, skip to next day
-    if (dateKey < kolkata.todayStr && completedCreated >= neededCompleted) {
-      forwardCursor.setUTCDate(forwardCursor.getUTCDate() + 1);
-      forwardDaysScanned++;
-      continue;
-    }
 
     if (selectedDayIndexes.has(forwardCursor.getUTCDay())) {
       const forwardTime = forwardCursor.getTime();
@@ -223,68 +302,31 @@ export async function generateSchedulesForBatch(
           endTime: slotTiming.endTime,
         });
 
-        // Determine if this slot is in the past or right now (Asia/Kolkata)
-        const [sh, sm] = (slotTiming.startTime || '09:00').split(':').map(Number);
-        const slotMins = (sh || 0) * 60 + (sm || 0);
-        const isSlotPastOrNow =
-          dateKey < kolkata.todayStr ||
-          (dateKey === kolkata.todayStr && kolkata.currentTotalMinutes >= slotMins);
-
-        if (completedCreated < neededCompleted && isSlotPastOrNow) {
-          const completedSlot = {
-            _id: `sched_${_id}_${dateKey}_${(slotTiming.startTime || '09:00').replace(':', '')}`,
-            teacher: teacherId || undefined,
-            completedBy: teacherId || undefined,
-            completedByName: batchTeacherName || undefined,
-            batch: _id,
+        const sessionNum = effectiveCompletedBase + scheduledCount + 1;
+        const newSlot = {
+          _id: `sched_${_id}_${dateKey}_${(slotTiming.startTime || '09:00').replace(':', '')}`,
+          teacher: teacherId || undefined,
+          batch: _id,
+          date: new Date(forwardTime),
+          startTime: slotTiming.startTime,
+          endTime: slotTiming.endTime,
+          status: 'Scheduled',
+          sessionNumber: sessionNum,
+          conflict: isConflict,
+          meetingLink: meetingLink || '',
+          notes: targetSessions > 0 ? `Class ${sessionNum} of ${targetSessions}` : 'Auto-generated for batch',
+          attendance: batchStudentIds.map((sId) => ({
+            studentId: sId,
+            isPresent: false,
             date: new Date(forwardTime),
-            startTime: slotTiming.startTime,
-            endTime: slotTiming.endTime,
-            status: 'Completed',
-            sessionNumber: existingCompletedCount + completedCreated + 1,
-            conflict: isConflict,
-            meetingLink: meetingLink || '',
-            notes: 'Auto-generated as Completed (Classes Already Completed)',
-            attendance: batchStudentIds.map((sId) => ({
-              studentId: sId,
-              isPresent: true,
-              date: new Date(forwardTime),
-            })),
-          };
+          })),
+        };
 
-          schedulesToCreate.push(completedSlot);
-          existingTimes.add(forwardTime);
-          daySlots.push(completedSlot);
-          teacherSlotsByDate.set(dateKey, daySlots);
-          completedCreated++;
-        } else {
-          const effectiveCompletedBase = Math.max(preCompletedClasses, existingCompletedCount + completedCreated);
-          const sessionNum = effectiveCompletedBase + scheduledCount + 1;
-          const newSlot = {
-            _id: `sched_${_id}_${dateKey}_${(slotTiming.startTime || '09:00').replace(':', '')}`,
-            teacher: teacherId || undefined,
-            batch: _id,
-            date: new Date(forwardTime),
-            startTime: slotTiming.startTime,
-            endTime: slotTiming.endTime,
-            status: 'Scheduled',
-            sessionNumber: sessionNum,
-            conflict: isConflict,
-            meetingLink: meetingLink || '',
-            notes: targetSessions > 0 ? `Class ${sessionNum} of ${targetSessions}` : 'Auto-generated for batch',
-            attendance: batchStudentIds.map((sId) => ({
-              studentId: sId,
-              isPresent: false,
-              date: new Date(forwardTime),
-            })),
-          };
-
-          schedulesToCreate.push(newSlot);
-          existingTimes.add(forwardTime);
-          daySlots.push(newSlot);
-          teacherSlotsByDate.set(dateKey, daySlots);
-          scheduledCount++;
-        }
+        schedulesToCreate.push(newSlot);
+        existingTimes.add(forwardTime);
+        daySlots.push(newSlot);
+        teacherSlotsByDate.set(dateKey, daySlots);
+        scheduledCount++;
       }
     }
 
@@ -1192,6 +1234,7 @@ export const updateBatch = async (req: Request, res: Response): Promise<void> =>
       // and regenerate auto-placeholder Completed slots if startDate or preCompletedClasses changed
       const existingAll = await Schedule.find({ batch: updated._id });
       const idsToDelete: string[] = [];
+      const autoCompletedExisting: any[] = [];
       for (const s of existingAll) {
         if (s.isArchived) continue;
         const hasAttendance = Array.isArray(s.attendance) && s.attendance.some((a: any) => Boolean(a.isPresent));
@@ -1203,7 +1246,26 @@ export const updateBatch = async (req: Request, res: Response): Promise<void> =>
           s.status === 'Completed' &&
           s.notes === AUTO_COMPLETED_NOTE
         ) {
-          idsToDelete.push(s._id.toString());
+          autoCompletedExisting.push(s);
+        }
+      }
+      if (autoCompletedExisting.length > 0) {
+        if (!effectiveStartDate || effectiveStartDate < kolkataNow.todayStr) {
+          for (const s of autoCompletedExisting) {
+            idsToDelete.push(s._id.toString());
+          }
+        } else {
+          // Moving/keeping Start Date Today or Future: preserve existing previous classes on their dates
+          const totalExistingCompleted = existingAll.filter((s: any) => s.status === 'Completed').length;
+          const excess = Math.max(0, totalExistingCompleted - validatedUpdatePreCompleted);
+          if (excess > 0) {
+            const newestFirst = [...autoCompletedExisting].sort(
+              (a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime()
+            );
+            for (let k = 0; k < Math.min(excess, newestFirst.length); k++) {
+              idsToDelete.push(newestFirst[k]._id.toString());
+            }
+          }
         }
       }
       if (idsToDelete.length > 0) {

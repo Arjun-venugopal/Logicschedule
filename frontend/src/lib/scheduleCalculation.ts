@@ -267,30 +267,109 @@ export function calculateBatchProgressAndSchedule(params: {
     const [sy, sm, sd] = cleanStartDate.split("-").map(Number);
     const [ty, tm, td] = kolkata.todayStr.split("-").map(Number);
     if (sy && sm && sd && ty && tm && td) {
-      const cursor = new Date(Date.UTC(sy, sm - 1, sd, 12, 0, 0));
+      const startCursor = new Date(Date.UTC(sy, sm - 1, sd, 12, 0, 0));
       const todayCursorUtc = new Date(Date.UTC(ty, tm - 1, td, 12, 0, 0));
       const neededCompleted = isContinuationSchedule ? 0 : effectiveCompletedCount;
-      let pastCompletedAssigned = 0;
+
+      const completedDateKeys = new Set<string>();
+      const forwardCompleted: SchedulePreviewItem[] = [];
+
+      // Step 1: Collect completed sessions from past Start Date up to Today
+      if (neededCompleted > 0 && startCursor.getTime() <= todayCursorUtc.getTime()) {
+        const pastCursor = new Date(startCursor.getTime());
+        let pastScanned = 0;
+        while (pastScanned < 450 && forwardCompleted.length < neededCompleted) {
+          const cy = pastCursor.getUTCFullYear();
+          const cm = String(pastCursor.getUTCMonth() + 1).padStart(2, "0");
+          const cd = String(pastCursor.getUTCDate()).padStart(2, "0");
+          const dateStr = `${cy}-${cm}-${cd}`;
+          if (dateStr > kolkata.todayStr) break;
+
+          const dayOfWeek = DAY_NAMES[pastCursor.getUTCDay()];
+          if (days.includes(dayOfWeek)) {
+            const timing = getSlotTiming(dayOfWeek);
+            const slotMins = parseTimeToMinutes(timing.startTime);
+            const isToday = dateStr === kolkata.todayStr;
+            const isPast = dateStr < kolkata.todayStr;
+            const isSlotPastOrNow = isPast || (isToday && kolkata.currentMinutes >= slotMins);
+
+            if (isSlotPastOrNow) {
+              completedDateKeys.add(dateStr);
+              forwardCompleted.push({
+                classNumber: 0,
+                dateStr,
+                displayDate: formatDisplayDate(pastCursor),
+                dayOfWeek,
+                startTime: timing.startTime,
+                endTime: timing.endTime,
+                formattedTime: `${formatTime12h(timing.startTime)} – ${formatTime12h(timing.endTime)}`,
+                status: "Completed",
+                isToday,
+                isPast,
+              });
+            }
+          }
+          pastCursor.setUTCDate(pastCursor.getUTCDate() + 1);
+          pastScanned++;
+        }
+      }
+
+      // If Start Date didn't leave enough past class days before Today for all completed classes,
+      // backfill remaining completed classes chronologically stepping backward along selected days.
+      const backfilledCompleted: SchedulePreviewItem[] = [];
+      const remainingToBackfill = neededCompleted - forwardCompleted.length;
+      if (remainingToBackfill > 0) {
+        const backCursor = new Date(Math.min(startCursor.getTime(), todayCursorUtc.getTime()));
+        backCursor.setUTCDate(backCursor.getUTCDate() - 1);
+        let backScanned = 0;
+        while (backScanned < 450 && backfilledCompleted.length < remainingToBackfill) {
+          const dayOfWeek = DAY_NAMES[backCursor.getUTCDay()];
+          if (days.includes(dayOfWeek)) {
+            const cy = backCursor.getUTCFullYear();
+            const cm = String(backCursor.getUTCMonth() + 1).padStart(2, "0");
+            const cd = String(backCursor.getUTCDate()).padStart(2, "0");
+            const dateStr = `${cy}-${cm}-${cd}`;
+            if (!completedDateKeys.has(dateStr)) {
+              completedDateKeys.add(dateStr);
+              const timing = getSlotTiming(dayOfWeek);
+              backfilledCompleted.push({
+                classNumber: 0,
+                dateStr,
+                displayDate: formatDisplayDate(backCursor),
+                dayOfWeek,
+                startTime: timing.startTime,
+                endTime: timing.endTime,
+                formattedTime: `${formatTime12h(timing.startTime)} – ${formatTime12h(timing.endTime)}`,
+                status: "Completed",
+                isToday: false,
+                isPast: true,
+              });
+            }
+          }
+          backCursor.setUTCDate(backCursor.getUTCDate() - 1);
+          backScanned++;
+        }
+      }
+
+      const orderedCompleted = [...backfilledCompleted.reverse(), ...forwardCompleted];
+      orderedCompleted.forEach((item, idx) => {
+        schedulePreview.push({ ...item, classNumber: idx + 1 });
+      });
+
+      // Step 2: Generate Upcoming Scheduled sessions from max(Start Date, Today) forward
+      const effectiveCompletedBase = isContinuationSchedule
+        ? effectiveCompletedCount
+        : Math.max(effectiveCompletedCount, orderedCompleted.length);
+      const remainingUpcomingTarget =
+        totalClasses > 0 ? Math.max(0, totalClasses - effectiveCompletedBase) : 15;
+
+      const cursor = new Date(Math.max(startCursor.getTime(), todayCursorUtc.getTime()));
       let upcomingGenerated = 0;
       let daysScanned = 0;
 
-      while (daysScanned < 450) {
-        const effectiveCompletedBase = isContinuationSchedule
-          ? effectiveCompletedCount
-          : Math.max(effectiveCompletedCount, pastCompletedAssigned);
-        const remainingUpcomingTarget =
-          totalClasses > 0 ? Math.max(0, totalClasses - effectiveCompletedBase) : 15;
-
-        if (pastCompletedAssigned >= neededCompleted && upcomingGenerated >= remainingUpcomingTarget) {
+      while (daysScanned < 450 && upcomingGenerated < remainingUpcomingTarget) {
+        if (totalClasses > 0 && effectiveCompletedBase + upcomingGenerated >= totalClasses) {
           break;
-        }
-        if (totalClasses > 0 && (effectiveCompletedBase + upcomingGenerated) >= totalClasses) {
-          break;
-        }
-
-        // Jump from past to today once needed completed classes are placed, matching backend calendar behavior
-        if (pastCompletedAssigned >= neededCompleted && cursor.getTime() < todayCursorUtc.getTime()) {
-          cursor.setTime(todayCursorUtc.getTime());
         }
 
         const cy = cursor.getUTCFullYear();
@@ -299,51 +378,22 @@ export function calculateBatchProgressAndSchedule(params: {
         const dateStr = `${cy}-${cm}-${cd}`;
         const dayOfWeek = DAY_NAMES[cursor.getUTCDay()];
 
-        if (dateStr < kolkata.todayStr && pastCompletedAssigned >= neededCompleted) {
-          cursor.setUTCDate(cursor.getUTCDate() + 1);
-          daysScanned++;
-          continue;
-        }
-
-        if (days.includes(dayOfWeek)) {
+        if (days.includes(dayOfWeek) && !completedDateKeys.has(dateStr)) {
           const timing = getSlotTiming(dayOfWeek);
-          const slotMins = parseTimeToMinutes(timing.startTime);
-          const isToday = dateStr === kolkata.todayStr;
-          const isPast = dateStr < kolkata.todayStr;
-          const isSlotPastOrNow = isPast || (isToday && kolkata.currentMinutes >= slotMins);
-
-          if (!isContinuationSchedule && pastCompletedAssigned < neededCompleted && isSlotPastOrNow) {
-            pastCompletedAssigned++;
-            schedulePreview.push({
-              classNumber: pastCompletedAssigned,
-              dateStr,
-              displayDate: formatDisplayDate(cursor),
-              dayOfWeek,
-              startTime: timing.startTime,
-              endTime: timing.endTime,
-              formattedTime: `${formatTime12h(timing.startTime)} – ${formatTime12h(timing.endTime)}`,
-              status: "Completed",
-              isToday,
-              isPast,
-            });
-          } else if (!isSlotPastOrNow || pastCompletedAssigned >= neededCompleted) {
-            if (upcomingGenerated < remainingUpcomingTarget) {
-              const classNum = effectiveCompletedBase + upcomingGenerated + 1;
-              upcomingGenerated++;
-              schedulePreview.push({
-                classNumber: classNum,
-                dateStr,
-                displayDate: formatDisplayDate(cursor),
-                dayOfWeek,
-                startTime: timing.startTime,
-                endTime: timing.endTime,
-                formattedTime: `${formatTime12h(timing.startTime)} – ${formatTime12h(timing.endTime)}`,
-                status: "Scheduled",
-                isToday,
-                isPast,
-              });
-            }
-          }
+          const classNum = effectiveCompletedBase + upcomingGenerated + 1;
+          upcomingGenerated++;
+          schedulePreview.push({
+            classNumber: classNum,
+            dateStr,
+            displayDate: formatDisplayDate(cursor),
+            dayOfWeek,
+            startTime: timing.startTime,
+            endTime: timing.endTime,
+            formattedTime: `${formatTime12h(timing.startTime)} – ${formatTime12h(timing.endTime)}`,
+            status: "Scheduled",
+            isToday: dateStr === kolkata.todayStr,
+            isPast: dateStr < kolkata.todayStr,
+          });
         }
 
         cursor.setUTCDate(cursor.getUTCDate() + 1);

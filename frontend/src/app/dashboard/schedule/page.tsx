@@ -32,8 +32,6 @@ const RESCHEDULED_COLOR = {
   badgeBorder: "border-purple-500/40",
 };
 
-const HOURS = Array.from({ length: 14 }, (_, i) => i + 9); // 9 AM – 10 PM
-
 const STATUS_OPTIONS = ["Scheduled", "Completed", "Cancelled", "Rescheduled"];
 
 interface Teacher {
@@ -157,6 +155,7 @@ export default function SchedulePage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [filterTeacher, setFilterTeacher] = useState<string>("");
   const [filterBatch, setFilterBatch] = useState<string>("");
+  const [filterStudent, setFilterStudent] = useState<string>("");
 
   const [viewMode, setViewMode] = useState<"day" | "week" | "month">("week");
 
@@ -198,6 +197,13 @@ export default function SchedulePage() {
   const { data: batches = [] } = useQuery<Batch[]>({
     queryKey: ["batches"],
     queryFn: async () => (await api.get("/batches")).data,
+    staleTime: 5 * 60 * 1000,
+    refetchOnWindowFocus: false,
+  });
+
+  const { data: allStudents = [] } = useQuery<any[]>({
+    queryKey: ["students-all"],
+    queryFn: async () => (await api.get("/students")).data,
     staleTime: 5 * 60 * 1000,
     refetchOnWindowFocus: false,
   });
@@ -457,17 +463,59 @@ export default function SchedulePage() {
     }
   }, [filterTeacher, filterBatch, filteredTeacherBatches]);
 
+  const studentBatchMap = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const st of allStudents) {
+      if (!st?._id) continue;
+      const set = new Set<string>();
+      const addId = (v: any) => {
+        const id = typeof v === "object" ? (v?._id || v)?.toString() : v?.toString();
+        if (id) set.add(id);
+      };
+      addId(st.batch);
+      if (Array.isArray(st.pastBatches)) {
+        st.pastBatches.forEach((pb: any) => addId(pb?.batch));
+      }
+      if (Array.isArray(st.restartHistory)) {
+        st.restartHistory.forEach((rh: any) => {
+          addId(rh?.previousBatchId);
+          addId(rh?.newBatchId);
+        });
+      }
+      map.set(st._id.toString(), set);
+    }
+    return map;
+  }, [allStudents]);
+
   // Memoized filtered schedules and O(1) lookup maps
   const filteredSchedules = useMemo(() => {
+    const selectedStuBatches = filterStudent ? studentBatchMap.get(filterStudent) : null;
     return schedules.filter((s: any) => {
       if (s.batch?.status === "Dropped" || s.batch?.status === "Cancelled") return false;
+      const sBatchId = s.batch?._id ? s.batch._id.toString() : (s.batch ? s.batch.toString() : "");
+      if (filterStudent) {
+        if (!selectedStuBatches || !sBatchId || !selectedStuBatches.has(sBatchId)) return false;
+      }
       if (!isTeacher) {
         if (filterTeacher && (s.teacher?._id || s.teacher) !== filterTeacher) return false;
-        if (filterBatch && (s.batch?._id || s.batch) !== filterBatch) return false;
+        if (filterBatch && sBatchId !== filterBatch) return false;
       }
       return true;
     });
-  }, [schedules, isTeacher, filterTeacher, filterBatch]);
+  }, [schedules, isTeacher, filterTeacher, filterBatch, filterStudent, studentBatchMap]);
+
+  const calendarHours = useMemo(() => {
+    let minH = 9;
+    let maxH = 22;
+    for (const s of filteredSchedules) {
+      const h = parseInt(s.startTime?.split(":")[0] || "9", 10);
+      if (!isNaN(h)) {
+        if (h < minH) minH = Math.max(5, h);
+        if (h > maxH) maxH = Math.min(23, h);
+      }
+    }
+    return Array.from({ length: maxH - minH + 1 }, (_, i) => i + minH);
+  }, [filteredSchedules]);
 
   const { cellEventMap, dayEventsMap } = useMemo(() => {
     const cellMap = new Map<string, PopulatedScheduleEntry[]>();
@@ -654,44 +702,58 @@ export default function SchedulePage() {
         </div>
       </div>
 
-      {/* Filters (Admin only) */}
-      {!isTeacher && (
-        <div className="flex flex-col md:flex-row md:items-center gap-3 shrink-0 bg-neutral-900 border border-neutral-800 p-3 rounded-2xl">
-          <div className="flex-1 md:max-w-xs">
-            <select
-              value={filterTeacher}
-              onChange={(e) => setFilterTeacher(e.target.value)}
-              className="w-full bg-neutral-800 border border-neutral-700 rounded-xl px-3 py-2 text-sm text-white outline-none focus:border-amber-500 transition-all"
-            >
-              <option value="">All Teachers</option>
-              {teachers.map((t: Teacher) => (
-                <option key={t._id} value={t._id}>{t.name}</option>
-              ))}
-            </select>
-          </div>
-          <div className="flex-1 md:max-w-xs">
-            <select
-              value={filterBatch}
-              onChange={(e) => setFilterBatch(e.target.value)}
-              className="w-full bg-neutral-800 border border-neutral-700 rounded-xl px-3 py-2 text-sm text-white outline-none focus:border-amber-500 transition-all"
-            >
-              <option value="">{filterTeacher ? "All Teacher's Batches" : "All Batches"}</option>
-              {filteredTeacherBatches.map((b: Batch) => (
-                <option key={b._id} value={b._id}>{b.name}</option>
-              ))}
-            </select>
-          </div>
-          {(filterTeacher || filterBatch) && (
-            <button
-              onClick={() => { setFilterTeacher(""); setFilterBatch(""); }}
-              className="p-2 text-neutral-400 hover:text-white bg-neutral-800 hover:bg-neutral-700 rounded-xl transition-colors"
-              title="Clear Filters"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
+      {/* Filters */}
+      <div className="flex flex-col md:flex-row md:items-center gap-3 shrink-0 bg-neutral-900 border border-neutral-800 p-3 rounded-2xl">
+        {!isTeacher && (
+          <>
+            <div className="flex-1 md:max-w-xs">
+              <select
+                value={filterTeacher}
+                onChange={(e) => setFilterTeacher(e.target.value)}
+                className="w-full bg-neutral-800 border border-neutral-700 rounded-xl px-3 py-2 text-sm text-white outline-none focus:border-amber-500 transition-all"
+              >
+                <option value="">All Teachers</option>
+                {teachers.map((t: Teacher) => (
+                  <option key={t._id} value={t._id}>{t.name}</option>
+                ))}
+              </select>
+            </div>
+            <div className="flex-1 md:max-w-xs">
+              <select
+                value={filterBatch}
+                onChange={(e) => setFilterBatch(e.target.value)}
+                className="w-full bg-neutral-800 border border-neutral-700 rounded-xl px-3 py-2 text-sm text-white outline-none focus:border-amber-500 transition-all"
+              >
+                <option value="">{filterTeacher ? "All Teacher's Batches" : "All Batches"}</option>
+                {filteredTeacherBatches.map((b: Batch) => (
+                  <option key={b._id} value={b._id}>{b.name}</option>
+                ))}
+              </select>
+            </div>
+          </>
+        )}
+        <div className="flex-1 md:max-w-xs">
+          <select
+            value={filterStudent}
+            onChange={(e) => setFilterStudent(e.target.value)}
+            className="w-full bg-neutral-800 border border-neutral-700 rounded-xl px-3 py-2 text-sm text-white outline-none focus:border-amber-500 transition-all"
+          >
+            <option value="">All Students (Student Calendar)</option>
+            {allStudents.map((st: any) => (
+              <option key={st._id} value={st._id}>{st.name}</option>
+            ))}
+          </select>
         </div>
-      )}
+        {(filterTeacher || filterBatch || filterStudent) && (
+          <button
+            onClick={() => { setFilterTeacher(""); setFilterBatch(""); setFilterStudent(""); }}
+            className="p-2 text-neutral-400 hover:text-white bg-neutral-800 hover:bg-neutral-700 rounded-xl transition-colors self-start md:self-auto"
+            title="Clear Filters"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
 
       {/* Calendar Grid */}
       <div className="bg-neutral-900 border border-neutral-800 rounded-2xl overflow-hidden flex flex-col flex-1 min-h-0 shadow-lg">
@@ -833,7 +895,7 @@ export default function SchedulePage() {
 
               {/* Time Rows */}
               <div className="flex-1 overflow-y-auto">
-                {HOURS.map((hour) => (
+                {calendarHours.map((hour) => (
                   <div
                     key={hour}
                     className="grid border-b border-neutral-800/40"

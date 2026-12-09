@@ -239,59 +239,78 @@ export default function BatchesPage() {
       teachers.find((t: any) => t._id === initialBatchTeacherId)?.name ||
       "Assigned Teacher";
 
-    if (editingId && !hasEditedScheduleFields && Array.isArray(editingBatchAnalytics?.schedules)) {
-      const visibleDb = editingBatchAnalytics.schedules
+    const kolkata = getKolkataNowDetails();
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const dbSchedules = Array.isArray(editingBatchAnalytics?.schedules) ? editingBatchAnalytics.schedules : [];
+    const mapDbRowToPreview = (s: any, classNumber: number): SchedulePreviewItem => {
+      const dateStr = getSafeDateOnly(s.date) || "";
+      const parts = dateStr.split("-").map(Number);
+      const dateUtc = parts.length === 3 ? new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], 12, 0, 0)) : new Date(s.date);
+      const dayOfWeek = !isNaN(dateUtc.getTime()) ? dayNames[dateUtc.getUTCDay()] : "";
+      const startTime = s.startTime || form.startTime || "09:00";
+      const endTime = s.endTime || computeEndTime(startTime, 60);
+      const isCompleted = s.status === "Completed";
+      const completedTeacher =
+        s.completedByName ||
+        s.completedBy?.name ||
+        s.teacher?.name ||
+        initialTeacherDisplay;
+      const upcomingTeacher = isTeacherChangedInEdit
+        ? selectedTeacherName
+        : (s.teacher?.name || selectedTeacherName);
+
+      return {
+        classNumber: s.sessionNumber || classNumber,
+        dateStr,
+        displayDate: !isNaN(dateUtc.getTime()) ? formatDisplayDate(dateUtc) : dateStr,
+        dayOfWeek,
+        startTime,
+        endTime,
+        formattedTime: `${formatTime12h(startTime)} – ${formatTime12h(endTime)}`,
+        status: isCompleted ? "Completed" : "Scheduled",
+        teacherName: isCompleted ? completedTeacher : upcomingTeacher,
+        isToday: dateStr === kolkata.todayStr,
+        isPast: dateStr < kolkata.todayStr,
+      };
+    };
+
+    if (editingId && !hasEditedScheduleFields && dbSchedules.length > 0) {
+      const visibleDb = dbSchedules
         .filter((s: any) => s.status === "Completed" || (!s.isArchived && s.status === "Scheduled"))
         .sort((a: any, b: any) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
       if (visibleDb.length > 0) {
-        const kolkata = getKolkataNowDetails();
-        const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
         const dbCompletedCount = visibleDb.filter((s: any) => s.status === "Completed").length;
         const fallbackOffset = (dbCompletedCount === 0 && editingBatch?.isRestarted)
           ? Number(editingBatch?.preRestartCompletedClasses ?? editingBatch?.preCompletedClasses ?? 0)
           : 0;
 
-        return visibleDb.map((s: any, idx: number) => {
-          const dateStr = getSafeDateOnly(s.date) || "";
-          const parts = dateStr.split("-").map(Number);
-          const dateUtc = parts.length === 3 ? new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], 12, 0, 0)) : new Date(s.date);
-          const dayOfWeek = !isNaN(dateUtc.getTime()) ? dayNames[dateUtc.getUTCDay()] : "";
-          const startTime = s.startTime || form.startTime || "09:00";
-          const endTime = s.endTime || computeEndTime(startTime, 60);
-          const isCompleted = s.status === "Completed";
-          const completedTeacher =
-            s.completedByName ||
-            s.completedBy?.name ||
-            s.teacher?.name ||
-            initialTeacherDisplay;
-          const upcomingTeacher = isTeacherChangedInEdit
-            ? selectedTeacherName
-            : (s.teacher?.name || selectedTeacherName);
-
-          return {
-            classNumber: s.sessionNumber || (fallbackOffset + idx + 1),
-            dateStr,
-            displayDate: !isNaN(dateUtc.getTime()) ? formatDisplayDate(dateUtc) : dateStr,
-            dayOfWeek,
-            startTime,
-            endTime,
-            formattedTime: `${formatTime12h(startTime)} – ${formatTime12h(endTime)}`,
-            status: isCompleted ? "Completed" : "Scheduled",
-            teacherName: isCompleted ? completedTeacher : upcomingTeacher,
-            isToday: dateStr === kolkata.todayStr,
-            isPast: dateStr < kolkata.todayStr,
-          };
-        });
+        return visibleDb.map((s: any, idx: number) => mapDbRowToPreview(s, fallbackOffset + idx + 1));
       }
     }
-    return progressCalculation.schedulePreview.map((item) => ({
+
+    const previewItems = progressCalculation.schedulePreview.map((item) => ({
       ...item,
       teacherName:
         item.status === "Completed"
           ? (editingId ? initialTeacherDisplay : selectedTeacherName)
           : selectedTeacherName,
     }));
+
+    // When editing an existing batch onto Today/Future (continuation mode), keep previously
+    // completed DB classes visible at the top so historical classes remain in the preview.
+    const hasCompletedInPreview = previewItems.some((item) => item.status === "Completed");
+    if (editingId && !hasCompletedInPreview && dbSchedules.length > 0) {
+      const dbCompleted = dbSchedules
+        .filter((s: any) => s.status === "Completed")
+        .sort((a: any, b: any) => new Date(a.date).getTime() - new Date(b.date).getTime())
+        .map((s: any, idx: number) => mapDbRowToPreview(s, idx + 1));
+      if (dbCompleted.length > 0) {
+        return [...dbCompleted, ...previewItems];
+      }
+    }
+
+    return previewItems;
   }, [
     editingId,
     hasEditedScheduleFields,

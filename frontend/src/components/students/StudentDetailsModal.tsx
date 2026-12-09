@@ -2888,6 +2888,23 @@ export function StudentDetailsModal({
                                     </div>
                                   )}
 
+                                  {/* Pre-completed prior session summary when DB rows are fewer than completed count */}
+                                  {verifiedPreCompletedGap > 0 && (
+                                    <div
+                                      className="p-2.5 rounded-xl border text-xs flex items-center justify-between gap-2"
+                                      style={
+                                        isDark
+                                          ? { backgroundColor: "rgba(16, 185, 129, 0.1)", borderColor: "rgba(16, 185, 129, 0.25)", color: "#6EE7B7" }
+                                          : { backgroundColor: "#ECFDF5", borderColor: "#A7F3D0", color: "#047857" }
+                                      }
+                                    >
+                                      <span className="flex items-center gap-1.5 font-medium">
+                                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                        {verifiedPreCompletedGap} prior completed class(es) already counted before current schedule entries.
+                                      </span>
+                                    </div>
+                                  )}
+
                                   {/* Table of Class History */}
                                   <div className={`overflow-x-auto rounded-xl border ${
                                     isDark ? "border-neutral-800/80 bg-neutral-900/60" : "border-[#E5E7EB] bg-[#FFFFFF]"
@@ -3273,7 +3290,7 @@ export function StudentDetailsModal({
                                               : { backgroundColor: "#ECFDF5", borderColor: "#A7F3D0", color: "#047857" }
                                           }
                                         >
-                                          {cls.isExtraClass ? "Extra Class" : `Class ${pbSchedules.length - cIdx}`}
+                                          {cls.isExtraClass ? "Extra Class" : (cls.sessionNumber ? `Class ${cls.sessionNumber}` : `Class ${cIdx + 1}`)}
                                         </span>
                                         {cls.isExtraClass && (
                                           <span

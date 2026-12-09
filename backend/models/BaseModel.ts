@@ -876,8 +876,6 @@ export class BaseModel {
     isFindOne: boolean = false
   ): Promise<any[]> {
     const sb = getSupabase();
-    let q = sb.from(this.collectionName).select('*');
-    
     const validCols = new Set(tableColumns[this.collectionName] || ['_id']);
     const queryKeys = Object.keys(query);
     let allKeysPushed = true;
@@ -888,68 +886,115 @@ export class BaseModel {
         allKeysPushed = false;
         continue;
       }
-
-      // Only push filter down to PostgreSQL if the column actually exists in the table schema
       if (!validCols.has(key)) {
         allKeysPushed = false;
         continue;
       }
-
       const val = query[key];
-      if (val instanceof Date) {
-        q = q.eq(key, val.toISOString());
-      } else if (val !== null && typeof val === 'object') {
-        if (val.$in && Array.isArray(val.$in) && val.$in.length > 0 && val.$in.length <= 50) {
-          q = q.in(key, val.$in);
-        } else if (val.$ne !== undefined && typeof val.$ne !== 'object') {
-          q = q.neq(key, val.$ne);
-        }
-        if (val.$gte !== undefined) {
-          const v = val.$gte instanceof Date ? val.$gte.toISOString() : val.$gte;
-          q = q.gte(key, v);
-        }
-        if (val.$gt !== undefined) {
-          const v = val.$gt instanceof Date ? val.$gt.toISOString() : val.$gt;
-          q = q.gt(key, v);
-        }
-        if (val.$lte !== undefined) {
-          const v = val.$lte instanceof Date ? val.$lte.toISOString() : val.$lte;
-          q = q.lte(key, v);
-        }
-        if (val.$lt !== undefined) {
-          const v = val.$lt instanceof Date ? val.$lt.toISOString() : val.$lt;
-          q = q.lt(key, v);
-        }
-      } else if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
-        q = q.eq(key, val);
+      if (val && typeof val === 'object' && !(val instanceof Date) && val.$in && Array.isArray(val.$in) && val.$in.length > 200) {
+        allKeysPushed = false;
       }
     }
 
-    if (sortOpt) {
-      const sortKey = Object.keys(sortOpt)[0];
-      if (validCols.has(sortKey)) {
+    const sortKey = sortOpt ? Object.keys(sortOpt)[0] : '';
+    const hasPushableSort = Boolean(!sortOpt || (sortKey && validCols.has(sortKey)));
+
+    const buildQuery = () => {
+      let q = sb.from(this.collectionName).select('*');
+      for (let i = 0; i < queryKeys.length; i++) {
+        const key = queryKeys[i];
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype' || key === '$or' || key === '$and') {
+          continue;
+        }
+        if (!validCols.has(key)) {
+          continue;
+        }
+
+        const val = query[key];
+        if (val instanceof Date) {
+          q = q.eq(key, val.toISOString());
+        } else if (val !== null && typeof val === 'object') {
+          if (val.$in && Array.isArray(val.$in) && val.$in.length > 0 && val.$in.length <= 200) {
+            q = q.in(key, val.$in);
+          } else if (val.$ne !== undefined && typeof val.$ne !== 'object') {
+            q = q.neq(key, val.$ne);
+          }
+          if (val.$gte !== undefined) {
+            const v = val.$gte instanceof Date ? val.$gte.toISOString() : val.$gte;
+            q = q.gte(key, v);
+          }
+          if (val.$gt !== undefined) {
+            const v = val.$gt instanceof Date ? val.$gt.toISOString() : val.$gt;
+            q = q.gt(key, v);
+          }
+          if (val.$lte !== undefined) {
+            const v = val.$lte instanceof Date ? val.$lte.toISOString() : val.$lte;
+            q = q.lte(key, v);
+          }
+          if (val.$lt !== undefined) {
+            const v = val.$lt instanceof Date ? val.$lt.toISOString() : val.$lt;
+            q = q.lt(key, v);
+          }
+        } else if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+          q = q.eq(key, val);
+        }
+      }
+
+      if (sortOpt && sortKey && validCols.has(sortKey)) {
         const ascending = sortOpt[sortKey] === 1 || sortOpt[sortKey] === 'asc';
-        q = q.order(sortKey, { ascending });
-      }
-    }
-
-    if (isFindOne && allKeysPushed) {
-      q = q.limit(1);
-    } else if (limitOpt && allKeysPushed && (!sortOpt || validCols.has(Object.keys(sortOpt)[0]))) {
-      q = q.limit(limitOpt);
-    }
-
-    const { data, error } = await q;
-    if (error) {
-      if (error.code === 'PGRST205' || error.message?.includes('schema cache')) {
-        console.warn(`[Supabase Notice] Table '${this.collectionName}' does not exist in schema cache. Using fallback.`);
+        q = q.order(sortKey, { ascending }).order('_id', { ascending: true });
       } else {
-        console.error(`Supabase query error on ${this.collectionName}:`, error.message);
+        q = q.order('_id', { ascending: true });
       }
-      throw error;
+
+      return q;
+    };
+
+    const rawRows: any[] = [];
+    if (isFindOne && allKeysPushed && hasPushableSort) {
+      const { data, error } = await buildQuery().limit(1);
+      if (error) {
+        if (error.code === 'PGRST205' || error.message?.includes('schema cache')) {
+          console.warn(`[Supabase Notice] Table '${this.collectionName}' does not exist in schema cache. Using fallback.`);
+        } else {
+          console.error(`Supabase query error on ${this.collectionName}:`, error.message);
+        }
+        throw error;
+      }
+      if (data) rawRows.push(...data);
+    } else if (limitOpt && limitOpt <= 1000 && allKeysPushed && hasPushableSort) {
+      const { data, error } = await buildQuery().limit(limitOpt);
+      if (error) {
+        if (error.code === 'PGRST205' || error.message?.includes('schema cache')) {
+          console.warn(`[Supabase Notice] Table '${this.collectionName}' does not exist in schema cache. Using fallback.`);
+        } else {
+          console.error(`Supabase query error on ${this.collectionName}:`, error.message);
+        }
+        throw error;
+      }
+      if (data) rawRows.push(...data);
+    } else {
+      const pageSize = 1000;
+      let offset = 0;
+      const MAX_PAGES = 50;
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const { data, error } = await buildQuery().range(offset, offset + pageSize - 1);
+        if (error) {
+          if (error.code === 'PGRST205' || error.message?.includes('schema cache')) {
+            console.warn(`[Supabase Notice] Table '${this.collectionName}' does not exist in schema cache. Using fallback.`);
+          } else {
+            console.error(`Supabase query error on ${this.collectionName}:`, error.message);
+          }
+          throw error;
+        }
+        if (!data || data.length === 0) break;
+        rawRows.push(...data);
+        if (data.length < pageSize) break;
+        offset += pageSize;
+      }
     }
 
-    const items = (data || []).map((row: any) => {
+    const items = rawRows.map((row: any) => {
       const item = { ...(row.data || {}), ...row, _id: row._id };
       delete item.data;
       convertTimestampsInPlace(item);

@@ -45,9 +45,10 @@ export const getSchedules = async (req: any, res: Response) => {
             .populate('batch', 'name subject status assignedTeacher')
             .populate('replacementTeacher', 'name email'),
           teacherBatchIds.length > 0
-            ? Schedule.find({ batch: { $in: teacherBatchIds }, status: 'Scheduled' })
+            ? Schedule.find({ batch: { $in: teacherBatchIds }, status: { $in: ['Scheduled', 'Completed'] } })
                 .sort({ date: -1 })
                 .populate('teacher', 'name email')
+                .populate('completedBy', 'name email')
                 .populate('batch', 'name subject status assignedTeacher')
                 .populate('replacementTeacher', 'name email')
             : Promise.resolve([])
