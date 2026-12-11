@@ -1214,6 +1214,8 @@ export const updatePayment = async (req: Request, res: Response): Promise<void> 
 
     const {
       totalFee: rawTotalFee,
+      amountPaid: rawAmountPaid,
+      paymentHistory: rawPaymentHistory,
       assignedClasses: rawAssignedClasses,
       dueAfterClasses: rawDueAfterClasses,
       salesExecutive: rawSalesExecutive,
@@ -1226,8 +1228,160 @@ export const updatePayment = async (req: Request, res: Response): Promise<void> 
     const totalFee = rawTotalFee !== undefined ? Math.max(0, Number(rawTotalFee) || 0) : Number(payment.totalFee) || 0;
     const assignedClasses = rawAssignedClasses !== undefined ? Math.max(1, Number(rawAssignedClasses) || 15) : (Number(payment.assignedClasses) || 15);
     const dueAfterClasses = rawDueAfterClasses !== undefined ? Number(rawDueAfterClasses) : calculateDueAfterClasses(assignedClasses);
-    const amountPaid = Number(payment.amountPaid) || 0;
+    const salesPerson = (rawSalesExecutive || rawClosedBy || payment.salesExecutive || payment.closedBy || 'Unassigned').trim();
+
+    const existingHistory: any[] = Array.isArray(payment.paymentHistory)
+      ? payment.paymentHistory.map((tx: any) => ({ ...tx }))
+      : [];
+
+    let nextHistory: any[] = existingHistory;
+    let amountPaid = Number(payment.amountPaid) || 0;
+
+    if (Array.isArray(rawPaymentHistory)) {
+      const sanitized: any[] = [];
+      for (let i = 0; i < rawPaymentHistory.length; i++) {
+        const incoming = rawPaymentHistory[i] || {};
+        const prevMatch =
+          existingHistory.find((ex: any) => ex.id && incoming.id && ex.id === incoming.id) ||
+          existingHistory[i] ||
+          {};
+        const txAmount = Number(incoming.amount);
+        if (!Number.isFinite(txAmount) || txAmount < 0) {
+          res.status(400).json({ message: 'Each paid payment amount must be 0 or greater' });
+          return;
+        }
+        const txDate = incoming.paymentDate || prevMatch.paymentDate || prevMatch.createdAt || new Date().toISOString();
+        const txMonth = toKolkataMonthKey(txDate) || prevMatch.paymentMonth || '';
+        sanitized.push({
+          ...prevMatch,
+          id: incoming.id || prevMatch.id || crypto.randomUUID(),
+          amount: txAmount,
+          paymentDate: txDate,
+          paymentMethod: (incoming.paymentMethod !== undefined ? incoming.paymentMethod : prevMatch.paymentMethod) || 'Bank Transfer',
+          transactionId: incoming.transactionId !== undefined ? String(incoming.transactionId) : (prevMatch.transactionId || ''),
+          paymentType: (incoming.paymentType !== undefined ? incoming.paymentType : prevMatch.paymentType) || 'Installment',
+          level: incoming.level !== undefined ? incoming.level : prevMatch.level,
+          isClosing: incoming.isClosing !== undefined ? Boolean(incoming.isClosing) : Boolean(prevMatch.isClosing),
+          isBalanceCompletion: Boolean(prevMatch.isBalanceCompletion),
+          paymentMonth: txMonth,
+          recordedBy: prevMatch.recordedBy || (req as any).user?.name || 'Admin',
+          salesExecutive: salesPerson,
+          closedBy: salesPerson,
+          notes: incoming.notes !== undefined ? String(incoming.notes) : (prevMatch.notes || ''),
+          createdAt: prevMatch.createdAt || new Date().toISOString(),
+        });
+      }
+      nextHistory = sanitized;
+      amountPaid = nextHistory.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+    } else if (rawAmountPaid !== undefined) {
+      const parsedPaid = Number(rawAmountPaid);
+      if (!Number.isFinite(parsedPaid) || parsedPaid < 0) {
+        res.status(400).json({ message: 'Already paid amount must be 0 or greater' });
+        return;
+      }
+      amountPaid = parsedPaid;
+      if (existingHistory.length === 1) {
+        nextHistory = [
+          {
+            ...existingHistory[0],
+            amount: amountPaid,
+            salesExecutive: salesPerson,
+            closedBy: salesPerson,
+          },
+        ];
+      } else if (existingHistory.length === 0 && amountPaid > 0) {
+        const txDate = payment.admissionDate || payment.paymentDate || payment.createdAt || new Date().toISOString();
+        nextHistory = [
+          {
+            id: `initial_${payment._id || id}`,
+            amount: amountPaid,
+            paymentDate: txDate,
+            paymentMethod: payment.paymentMethod || 'Bank Transfer',
+            transactionId: '',
+            recordedBy: (req as any).user?.name || 'Admin',
+            paymentType: totalFee > 0 && amountPaid >= totalFee ? 'Full Payment' : 'Initial Payment',
+            isClosing: true,
+            isBalanceCompletion: totalFee > 0 && amountPaid >= totalFee,
+            paymentMonth: toKolkataMonthKey(txDate),
+            salesExecutive: salesPerson,
+            closedBy: salesPerson,
+            remainingBalance: Math.max(0, totalFee - amountPaid),
+            notes: notes !== undefined ? notes : (payment.notes || ''),
+            createdAt: new Date().toISOString(),
+          },
+        ];
+      } else if (existingHistory.length > 1) {
+        const currentSum = existingHistory.reduce((s, t) => s + (Number(t.amount) || 0), 0);
+        const delta = amountPaid - currentSum;
+        if (delta !== 0) {
+          const lastIdx = existingHistory.length - 1;
+          const adjustedLast = (Number(existingHistory[lastIdx].amount) || 0) + delta;
+          if (adjustedLast < 0) {
+            res.status(400).json({ message: 'Please edit individual installment entries to reduce already paid amount below the latest payment' });
+            return;
+          }
+          nextHistory = existingHistory.map((tx, idx) =>
+            idx === lastIdx ? { ...tx, amount: adjustedLast, salesExecutive: salesPerson, closedBy: salesPerson } : { ...tx, salesExecutive: salesPerson, closedBy: salesPerson }
+          );
+        }
+      }
+    }
+
+    if (amountPaid > totalFee) {
+      res.status(400).json({
+        message: `Total already paid amount (₹${amountPaid.toLocaleString('en-IN')}) cannot exceed Total Course Fee (₹${totalFee.toLocaleString('en-IN')})`,
+      });
+      return;
+    }
+
     const remainingAmount = Math.max(0, totalFee - amountPaid);
+
+    // Recalculate chronological running balances, balance completion metadata, and closing attribution
+    let admissionDate = payment.admissionDate || null;
+    let closingMonth = payment.closingMonth || null;
+    let balanceCompletedDate = payment.balanceCompletedDate || null;
+    let balanceCompletedMonth = payment.balanceCompletedMonth || null;
+
+    if (nextHistory.length > 0) {
+      const sortedIndices = nextHistory
+        .map((tx, idx) => ({
+          idx,
+          time: new Date(tx.paymentDate || tx.createdAt || 0).getTime() || 0,
+        }))
+        .sort((a, b) => a.time - b.time);
+
+      let runningPaid = 0;
+      const lastSortedIdx = sortedIndices[sortedIndices.length - 1].idx;
+      for (const entry of sortedIndices) {
+        const tx = nextHistory[entry.idx];
+        runningPaid += Number(tx.amount) || 0;
+        tx.remainingBalance = Math.max(0, totalFee - runningPaid);
+        tx.salesExecutive = salesPerson;
+        tx.closedBy = salesPerson;
+        tx.isBalanceCompletion = remainingAmount <= 0 && totalFee > 0 && entry.idx === lastSortedIdx;
+      }
+
+      const closingTx = nextHistory.find((t) => t.isClosing) || nextHistory[sortedIndices[0].idx];
+      if (closingTx?.paymentDate) {
+        admissionDate = closingTx.paymentDate;
+        closingMonth = toKolkataMonthKey(closingTx.paymentDate) || closingMonth;
+      }
+
+      if (remainingAmount <= 0 && (amountPaid > 0 || totalFee === 0)) {
+        const finalTx = nextHistory[lastSortedIdx];
+        balanceCompletedDate = finalTx.paymentDate || finalTx.createdAt || new Date().toISOString();
+        balanceCompletedMonth = toKolkataMonthKey(balanceCompletedDate);
+      } else {
+        balanceCompletedDate = null;
+        balanceCompletedMonth = null;
+      }
+    } else if (remainingAmount > 0) {
+      balanceCompletedDate = null;
+      balanceCompletedMonth = null;
+    } else if (remainingAmount <= 0 && amountPaid > 0 && !balanceCompletedDate) {
+      balanceCompletedDate = new Date().toISOString();
+      balanceCompletedMonth = toKolkataMonthKey(balanceCompletedDate);
+    }
 
     const batchId = payment.batch?._id || payment.batch;
     const completedClasses = batchId ? await getCompletedClassesForBatch(batchId.toString()) : 0;
@@ -1242,19 +1396,23 @@ export const updatePayment = async (req: Request, res: Response): Promise<void> 
       });
     }
 
-    const salesPerson = (rawSalesExecutive || rawClosedBy || payment.salesExecutive || payment.closedBy || 'Unassigned').trim();
-
     const updatedPayment = await Payment.safeFindByIdAndUpdate(id, {
       $set: {
         totalFee,
+        amountPaid,
         assignedClasses,
         dueAfterClasses,
         remainingAmount,
         paymentStatus: finalStatus,
-        paymentType: paymentType || payment.paymentType || 'Full Payment',
+        paymentType: paymentType || payment.paymentType || (remainingAmount <= 0 ? 'Full Payment' : 'Custom Payment'),
         salesExecutive: salesPerson,
         closedBy: salesPerson,
         notes: notes !== undefined ? notes : (payment.notes || ''),
+        paymentHistory: nextHistory,
+        admissionDate,
+        closingMonth,
+        balanceCompletedDate,
+        balanceCompletedMonth,
       },
     });
 

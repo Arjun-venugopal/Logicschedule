@@ -660,3 +660,384 @@ export const executeSystemCleanup = async (req: any, res: Response) => {
     res.status(500).json({ message: 'Failed to execute system cleanup', detail: error.message });
   }
 };
+
+export type NormalizedDemoCourse = 'Earlylogic' | 'AI Coding' | 'Scratch + AI' | 'Other';
+
+const TRACKED_CONVERSION_COURSES: Array<'Earlylogic' | 'AI Coding' | 'Scratch + AI'> = [
+  'Earlylogic',
+  'AI Coding',
+  'Scratch + AI',
+];
+
+const CONFIRMED_ADMISSION_VALUES = new Set([
+  'yes',
+  'won',
+  'converted',
+  'admitted',
+  'teacher is not confirmed',
+  'teacher not confirmed',
+]);
+
+const MONTH_SHORT_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const MONTH_LONG_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+
+export function isDemoCancelled(demo: any): boolean {
+  return String(demo?.status || '').trim().toLowerCase() === 'cancelled';
+}
+
+export function isDemoCompleted(demo: any): boolean {
+  return String(demo?.status || '').trim().toLowerCase() === 'completed';
+}
+
+export function isDemoConverted(demo: any): boolean {
+  if (!demo || isDemoCancelled(demo)) return false;
+  const val = String(demo.admissionConfirmed || '').trim().toLowerCase();
+  return CONFIRMED_ADMISSION_VALUES.has(val);
+}
+
+/**
+ * Normalizes demo subject strings into canonical conversion tracking categories.
+ * Merges Scratch and Scratch + AI under "Scratch + AI" as required.
+ */
+export function normalizeDemoCourseCategory(subject?: string): NormalizedDemoCourse {
+  const norm = String(subject || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!norm) return 'Other';
+
+  if (
+    norm.includes('earlylogic') ||
+    norm.includes('early logic') ||
+    norm.includes('scratch jr') ||
+    norm.includes('scratchjr') ||
+    norm.includes('scratch junior') ||
+    norm.includes('svratch jr')
+  ) {
+    return 'Earlylogic';
+  }
+
+  if (
+    norm.includes('scratch') ||
+    norm.includes('scratach') ||
+    norm.includes('scratrch') ||
+    norm.includes('scracth') ||
+    norm.includes('sratch')
+  ) {
+    return 'Scratch + AI';
+  }
+
+  if (
+    norm.includes('ai coding') ||
+    norm.includes('ai & ml') ||
+    norm.includes('+ai') ||
+    norm.includes('+ ai') ||
+    norm.includes('plus ai') ||
+    norm.includes('and ai') ||
+    norm.includes('coding + ai') ||
+    norm.includes('advanced ai') ||
+    /\bai\b/.test(norm)
+  ) {
+    return 'AI Coding';
+  }
+
+  return 'Other';
+}
+
+export function getKolkataYearMonth(dateInput?: Date | string | null): {
+  year: number;
+  month: number;
+  dateStr: string;
+  monthKey: string;
+} | null {
+  if (!dateInput) return null;
+  const d = new Date(dateInput);
+  if (isNaN(d.getTime())) return null;
+  const dateStr = d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || !parts[0] || !parts[1]) return null;
+  return {
+    year: parts[0],
+    month: parts[1],
+    dateStr,
+    monthKey: dateStr.substring(0, 7),
+  };
+}
+
+function calcConversionRate(admissions: number, demos: number): number {
+  if (!demos || demos <= 0) return 0;
+  return Number(((admissions / demos) * 100).toFixed(1));
+}
+
+function formatMonthLabel(monthKey: string): string {
+  const [yStr, mStr] = monthKey.split('-');
+  const mIdx = Number(mStr) - 1;
+  const mName = MONTH_SHORT_NAMES[mIdx] || mStr;
+  return `${mName} ${yStr}`;
+}
+
+export function computeDemoConversionAnalytics(
+  rawDemos: any[],
+  options: { mode?: 'month' | 'all'; month?: number; year?: number; now?: Date } = {}
+) {
+  const kolkataNow = getKolkataYearMonth(options.now || new Date())!;
+  const mode: 'month' | 'all' = options.mode === 'all' ? 'all' : 'month';
+  const targetYear =
+    mode === 'month'
+      ? (Number(options.year) > 2000 ? Number(options.year) : kolkataNow.year)
+      : null;
+  const targetMonth =
+    mode === 'month'
+      ? (Number(options.month) >= 1 && Number(options.month) <= 12 ? Number(options.month) : kolkataNow.month)
+      : null;
+  const targetMonthKey =
+    mode === 'month' && targetYear && targetMonth
+      ? `${targetYear}-${String(targetMonth).padStart(2, '0')}`
+      : null;
+
+  // Deduplicate actual non-cancelled demo records safely (preserving siblings with distinct names)
+  const dedupById = new Map<string, any>();
+  const dedupComposite = new Map<string, any>();
+
+  const scoreRecord = (d: any): number => {
+    let score = 0;
+    if (isDemoConverted(d)) score += 100;
+    if (String(d?.status || '').toLowerCase() === 'completed') score += 10;
+    const upd = d?.updatedAt ? new Date(d.updatedAt).getTime() : 0;
+    return score + (isNaN(upd) ? 0 : upd / 1e15);
+  };
+
+  for (let i = 0; i < (rawDemos || []).length; i++) {
+    const demo = rawDemos[i];
+    if (!demo || isDemoCancelled(demo)) continue;
+
+    const rawId = demo._id ? demo._id.toString() : `idx_${i}`;
+    if (dedupById.has(rawId)) continue;
+    dedupById.set(rawId, demo);
+
+    const dateMeta = getKolkataYearMonth(demo.date) || getKolkataYearMonth(demo.createdAt);
+    const cleanName = String(demo.studentName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const cleanPhone = String(demo.phoneNumber || '').replace(/\D/g, '').slice(-10);
+    const cleanEmail = String(demo.studentEmail || '').trim().toLowerCase();
+    const contactKey = cleanPhone.length >= 7 ? cleanPhone : cleanEmail;
+    const courseCat = normalizeDemoCourseCategory(demo.subject);
+
+    const compositeKey =
+      cleanName && contactKey && dateMeta
+        ? `${cleanName}::${contactKey}::${courseCat}::${dateMeta.dateStr}`
+        : `id::${rawId}`;
+
+    const existing = dedupComposite.get(compositeKey);
+    if (!existing || scoreRecord(demo) > scoreRecord(existing)) {
+      dedupComposite.set(compositeKey, demo);
+    }
+  }
+
+  const validDemos = Array.from(dedupComposite.values());
+
+  // Accumulate monthly trend across all months & filtered metrics in a single O(N) pass
+  const monthlyMap = new Map<string, { totalDemos: number; completedDemos: number; totalAdmissions: number }>();
+  const yearsSet = new Set<number>([kolkataNow.year]);
+
+  let filteredDemos = 0;
+  let filteredCompletedDemos = 0;
+  let filteredAdmissions = 0;
+
+  const courseCounts: Record<'Earlylogic' | 'AI Coding' | 'Scratch + AI', { demos: number; completed: number; admissions: number }> = {
+    Earlylogic: { demos: 0, completed: 0, admissions: 0 },
+    'AI Coding': { demos: 0, completed: 0, admissions: 0 },
+    'Scratch + AI': { demos: 0, completed: 0, admissions: 0 },
+  };
+  let otherDemos = 0;
+  let otherCompletedDemos = 0;
+  let otherAdmissions = 0;
+  const otherSubjectMap = new Map<string, { totalDemos: number; completedDemos: number; totalAdmissions: number }>();
+
+  for (const demo of validDemos) {
+    const dateMeta = getKolkataYearMonth(demo.date) || getKolkataYearMonth(demo.createdAt);
+    const monthKey = dateMeta ? dateMeta.monthKey : null;
+    if (dateMeta) {
+      yearsSet.add(dateMeta.year);
+    }
+
+    const completed = isDemoCompleted(demo);
+    const converted = isDemoConverted(demo);
+
+    if (monthKey) {
+      const mEntry = monthlyMap.get(monthKey) || { totalDemos: 0, completedDemos: 0, totalAdmissions: 0 };
+      mEntry.totalDemos++;
+      if (completed) mEntry.completedDemos++;
+      if (converted) mEntry.totalAdmissions++;
+      monthlyMap.set(monthKey, mEntry);
+    }
+
+    const matchesFilter = mode === 'all' || (monthKey !== null && monthKey === targetMonthKey);
+    if (!matchesFilter) continue;
+
+    filteredDemos++;
+    if (completed) filteredCompletedDemos++;
+    if (converted) filteredAdmissions++;
+
+    const category = normalizeDemoCourseCategory(demo.subject);
+    if (category === 'Other') {
+      otherDemos++;
+      if (completed) otherCompletedDemos++;
+      if (converted) otherAdmissions++;
+      const subjLabel = String(demo.subject || 'Unspecified').trim() || 'Unspecified';
+      const subEntry = otherSubjectMap.get(subjLabel) || { totalDemos: 0, completedDemos: 0, totalAdmissions: 0 };
+      subEntry.totalDemos++;
+      if (completed) subEntry.completedDemos++;
+      if (converted) subEntry.totalAdmissions++;
+      otherSubjectMap.set(subjLabel, subEntry);
+    } else {
+      courseCounts[category].demos++;
+      if (completed) courseCounts[category].completed++;
+      if (converted) courseCounts[category].admissions++;
+    }
+  }
+
+  const notConverted = Math.max(0, filteredDemos - filteredAdmissions);
+  const overallConversionRate = calcConversionRate(filteredAdmissions, filteredCompletedDemos);
+
+  const courses = TRACKED_CONVERSION_COURSES.map((course) => {
+    const c = courseCounts[course];
+    return {
+      course,
+      totalDemos: c.demos,
+      completedDemos: c.completed,
+      totalAdmissions: c.admissions,
+      notConverted: Math.max(0, c.demos - c.admissions),
+      conversionRate: calcConversionRate(c.admissions, c.completed),
+    };
+  });
+
+  // Build Monthly Conversion Trend
+  const trendKeys: string[] = [];
+  if (mode === 'month' && targetYear && targetMonth) {
+    // 6-month continuous window ending at the selected month & year
+    for (let offset = 5; offset >= 0; offset--) {
+      const d = new Date(Date.UTC(targetYear, targetMonth - 1 - offset, 15));
+      const mk = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      trendKeys.push(mk);
+    }
+  } else {
+    const existingKeys = Array.from(monthlyMap.keys()).sort();
+    if (existingKeys.length > 0) {
+      trendKeys.push(...existingKeys);
+    } else {
+      for (let offset = 5; offset >= 0; offset--) {
+        const d = new Date(Date.UTC(kolkataNow.year, kolkataNow.month - 1 - offset, 15));
+        trendKeys.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+      }
+    }
+  }
+
+  const monthlyTrend = trendKeys.map((mk) => {
+    const m = monthlyMap.get(mk) || { totalDemos: 0, completedDemos: 0, totalAdmissions: 0 };
+    return {
+      monthKey: mk,
+      monthLabel: formatMonthLabel(mk),
+      totalDemos: m.totalDemos,
+      completedDemos: m.completedDemos,
+      totalAdmissions: m.totalAdmissions,
+      notConverted: Math.max(0, m.totalDemos - m.totalAdmissions),
+      conversionRate: calcConversionRate(m.totalAdmissions, m.completedDemos),
+      isSelected: mode === 'month' && mk === targetMonthKey,
+    };
+  });
+
+  const filterLabel =
+    mode === 'all'
+      ? 'All Time'
+      : `${MONTH_LONG_NAMES[(targetMonth || 1) - 1]} ${targetYear}`;
+
+  return {
+    filter: {
+      mode,
+      month: targetMonth,
+      year: targetYear,
+      monthKey: targetMonthKey,
+      label: filterLabel,
+    },
+    overview: {
+      totalDemos: filteredDemos,
+      completedDemos: filteredCompletedDemos,
+      totalAdmissions: filteredAdmissions,
+      notConverted,
+      conversionRate: overallConversionRate,
+    },
+    courses,
+    otherCourses: {
+      totalDemos: otherDemos,
+      completedDemos: otherCompletedDemos,
+      totalAdmissions: otherAdmissions,
+      notConverted: Math.max(0, otherDemos - otherAdmissions),
+      conversionRate: calcConversionRate(otherAdmissions, otherCompletedDemos),
+      subjects: Array.from(otherSubjectMap.entries()).map(([subject, counts]) => ({
+        subject,
+        totalDemos: counts.totalDemos,
+        completedDemos: counts.completedDemos,
+        totalAdmissions: counts.totalAdmissions,
+        conversionRate: calcConversionRate(counts.totalAdmissions, counts.completedDemos),
+      })),
+    },
+    monthlyTrend,
+    availableYears: Array.from(yearsSet).sort((a, b) => b - a),
+  };
+}
+
+// @desc    Get Demo Conversion Rate & Admission Analytics
+// @route   GET /stats/demo-conversion
+// @access  Private (Admin, Super Admin, Sales Person, Sub Admin with demoSessions read)
+export const getDemoConversionAnalytics = async (req: any, res: Response) => {
+  try {
+    const role = req.user?.role;
+    const isAdminOrSuper = role === 'Admin' || role === 'Super Admin';
+    const isSubAdminAllowed = role === 'Sub Admin' && req.user?.permissions?.demoSessions?.read === true;
+    const isSales = role === 'Sales Person';
+
+    if (!isAdminOrSuper && !isSubAdminAllowed && !isSales) {
+      return res.status(403).json({ message: 'Forbidden: Insufficient permissions for demo conversion analytics' });
+    }
+
+    const modeParam = String(req.query?.mode || 'month').toLowerCase() === 'all' ? 'all' : 'month';
+    const kolkataNow = getKolkataYearMonth(new Date())!;
+    const reqMonth = req.query?.month ? Number(req.query.month) : kolkataNow.month;
+    const reqYear = req.query?.year ? Number(req.query.year) : kolkataNow.year;
+
+    const scopeKey = isSales ? `sales_${req.user._id}` : 'all';
+    const periodKey = modeParam === 'all' ? 'all' : `${reqYear}_${reqMonth}`;
+    const cacheKey = `stats_demo_conversion_${scopeKey}_${periodKey}`;
+    const cached = serverCache.get(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
+
+    let query: any = {};
+    if (isSales) {
+      const escapedName = req.user.name ? req.user.name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
+      query = {
+        $or: [
+          { createdBy: req.user._id.toString() },
+          ...(escapedName ? [{ salesExecutive: { $regex: `^${escapedName}$` } }] : []),
+        ],
+      };
+    }
+
+    const demoSessions = await DemoSession.find(query).select(
+      '_id studentName studentEmail phoneNumber subject date createdAt updatedAt status admissionConfirmed'
+    );
+
+    const payload = computeDemoConversionAnalytics(demoSessions, {
+      mode: modeParam,
+      month: reqMonth,
+      year: reqYear,
+    });
+
+    serverCache.set(cacheKey, payload, 30_000);
+    return res.json(payload);
+  } catch (error: any) {
+    console.error('Demo conversion analytics error:', error.message);
+    return res.status(500).json({ message: 'Failed to retrieve demo conversion analytics', detail: error.message });
+  }
+};

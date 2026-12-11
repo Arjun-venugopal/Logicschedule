@@ -405,6 +405,8 @@ export default function DemoSessionsPage() {
     mutationFn: (data: DemoSessionForm) => api.post("/demo-sessions", data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["demo-sessions"] });
+      queryClient.invalidateQueries({ queryKey: ["demo-conversion"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
       closeModal();
       setDuplicateWarning(null);
     },
@@ -506,6 +508,8 @@ export default function DemoSessionsPage() {
       api.put(`/demo-sessions/${id}`, data),
     onSuccess: (_res, variables) => {
       queryClient.invalidateQueries({ queryKey: ["demo-sessions"] });
+      queryClient.invalidateQueries({ queryKey: ["demo-conversion"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
       closeModal();
       if (variables.data.admissionConfirmed === "Yes" || variables.data.admissionConfirmed === "Won") {
         const prev = demoSessions.find((s) => s._id === variables.id);
@@ -523,6 +527,8 @@ export default function DemoSessionsPage() {
     mutationFn: (id: string) => api.delete(`/demo-sessions/${id}`),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["demo-sessions"] });
+      queryClient.invalidateQueries({ queryKey: ["demo-conversion"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
       setDeleteConfirm(null);
       setSuccessMessage("Demo session deleted successfully");
       setTimeout(() => setSuccessMessage(null), 4000);

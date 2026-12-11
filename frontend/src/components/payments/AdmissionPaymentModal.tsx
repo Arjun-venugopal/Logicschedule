@@ -100,6 +100,8 @@ export function AdmissionPaymentModal({
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["payments"] });
       queryClient.invalidateQueries({ queryKey: ["demo-sessions"] });
+      queryClient.invalidateQueries({ queryKey: ["demo-conversion"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard-stats"] });
       queryClient.invalidateQueries({ queryKey: ["students"] });
       queryClient.invalidateQueries({ queryKey: ["students-all"] });
       queryClient.invalidateQueries({ queryKey: ["payment-notifications"] });

@@ -4,16 +4,17 @@ import { useState, useMemo, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuthStore } from "@/store/authStore";
 import { useSearchStore } from "@/store/searchStore";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/axios";
-import { motion } from "framer-motion";
+import { usePermissions } from "@/hooks/usePermissions";
+import { useTheme } from "@/context/ThemeContext";
+import { DemoConversionSection } from "@/components/dashboard/DemoConversionSection";
 import Link from "next/link";
 import {
   Users,
   BookOpen,
   Clock,
   AlertCircle,
-  TrendingUp,
   Calendar,
   RefreshCw,
   ChevronDown,
@@ -25,7 +26,6 @@ import {
   Brain,
   Terminal,
   Smartphone,
-  Layers,
 } from "lucide-react";
 import dynamic from "next/dynamic";
 
@@ -40,14 +40,18 @@ const WeeklyClassesChart = dynamic(
     ssr: false,
     loading: () => (
       <div className="h-full w-full flex items-center justify-center">
-        <div className="w-6 h-6 border-2 border-amber-500 border-t-transparent rounded-full animate-spin" />
+        <div className="w-5 h-5 border-2 border-amber-500 border-t-transparent rounded-full animate-spin" />
       </div>
     ),
   }
 );
+
 export default function DashboardPage() {
   const { user } = useAuthStore();
   const { setSearchQuery } = useSearchStore();
+  const queryClient = useQueryClient();
+  const { isAdmin, isSubAdmin, canRead } = usePermissions();
+  const { isDark } = useTheme();
   const router = useRouter();
 
   useEffect(() => {
@@ -56,7 +60,7 @@ export default function DashboardPage() {
     }
   }, [user, router]);
 
-  const isAdmin = user?.role === "Admin" || user?.role === "Super Admin";
+  const canViewDemoConversion = isAdmin || (isSubAdmin && canRead("demoSessions"));
   const [showAllLiveTeachers, setShowAllLiveTeachers] = useState(false);
   const [showActiveAnalyticsModal, setShowActiveAnalyticsModal] = useState(false);
 
@@ -65,7 +69,7 @@ export default function DashboardPage() {
     queryFn: async () => (await api.get("/stats")).data,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
-    refetchInterval: false, // Manual refresh via Refresh button to preserve quota
+    refetchInterval: false,
   });
 
   const handleCourseFilterClick = (searchFilter: string) => {
@@ -76,41 +80,30 @@ export default function DashboardPage() {
   const courseCards = useMemo(() => {
     const cd = stats?.courseDistribution;
     if (!cd) return [];
-
     const total = cd.totalStudents || 1;
 
     return [
       {
         key: "earlyLogic",
         title: "EarlyLogic",
-        badge: "Age 4 - 7",
+        badge: "Age 4–7",
         count: cd.earlyLogic?.count ?? 0,
         activeCount: cd.earlyLogic?.activeCount ?? 0,
         pct: Math.round(((cd.earlyLogic?.count ?? 0) / total) * 100),
         icon: Sparkles,
         searchFilter: "Early",
-        borderColor: "border-purple-500/30 hover:border-purple-500/60",
-        bgGradient: "bg-gradient-to-br from-purple-500/10 via-purple-500/5 to-transparent",
-        iconStyle: "bg-purple-500/15 text-purple-400 border border-purple-500/30",
-        barColor: "bg-purple-500",
-        badgeStyle: "bg-purple-500/15 text-purple-300 border border-purple-500/30",
-        desc: "Logic Foundations & Scratch Jr",
+        desc: "Logic & Scratch Jr",
       },
       {
         key: "scratch",
         title: "Scratch",
-        badge: "Age 8 - 15",
+        badge: "Age 8–15",
         count: cd.scratch?.count ?? 0,
         activeCount: cd.scratch?.activeCount ?? 0,
         pct: Math.round(((cd.scratch?.count ?? 0) / total) * 100),
         icon: Code2,
         searchFilter: "Scratch",
-        borderColor: "border-amber-500/30 hover:border-amber-500/60",
-        bgGradient: "bg-gradient-to-br from-amber-500/10 via-amber-500/5 to-transparent",
-        iconStyle: "bg-amber-500/15 text-amber-400 border border-amber-500/30",
-        barColor: "bg-amber-500",
-        badgeStyle: "bg-amber-500/15 text-amber-300 border border-amber-500/30",
-        desc: "Visual Blocks & Game Design",
+        desc: "Blocks & Game Design",
       },
       {
         key: "robotics",
@@ -121,11 +114,6 @@ export default function DashboardPage() {
         pct: Math.round(((cd.robotics?.count ?? 0) / total) * 100),
         icon: Bot,
         searchFilter: "Robotics",
-        borderColor: "border-blue-500/30 hover:border-blue-500/60",
-        bgGradient: "bg-gradient-to-br from-blue-500/10 via-blue-500/5 to-transparent",
-        iconStyle: "bg-blue-500/15 text-blue-400 border border-blue-500/30",
-        barColor: "bg-blue-500",
-        badgeStyle: "bg-blue-500/15 text-blue-300 border border-blue-500/30",
         desc: "Circuits, IoT & Sensors",
       },
       {
@@ -137,416 +125,572 @@ export default function DashboardPage() {
         pct: Math.round(((cd.aiCoding?.count ?? 0) / total) * 100),
         icon: Brain,
         searchFilter: "AI",
-        borderColor: "border-pink-500/30 hover:border-pink-500/60",
-        bgGradient: "bg-gradient-to-br from-pink-500/10 via-pink-500/5 to-transparent",
-        iconStyle: "bg-pink-500/15 text-pink-400 border border-pink-500/30",
-        barColor: "bg-pink-500",
-        badgeStyle: "bg-pink-500/15 text-pink-300 border border-pink-500/30",
-        desc: "Machine Learning & Neural Logic",
+        desc: "Machine Learning",
       },
       {
         key: "python",
         title: "Python",
-        badge: "Core Coding",
+        badge: "Coding",
         count: cd.python?.count ?? 0,
         activeCount: cd.python?.activeCount ?? 0,
         pct: Math.round(((cd.python?.count ?? 0) / total) * 100),
         icon: Terminal,
         searchFilter: "Python",
-        borderColor: "border-emerald-500/30 hover:border-emerald-500/60",
-        bgGradient: "bg-gradient-to-br from-emerald-500/10 via-emerald-500/5 to-transparent",
-        iconStyle: "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30",
-        barColor: "bg-emerald-500",
-        badgeStyle: "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30",
-        desc: "Syntax, Algorithms & Scripting",
+        desc: "Algorithms & Scripting",
       },
       {
         key: "appDevelopment",
-        title: "App Development",
-        badge: "Apps & UI",
+        title: "App Dev",
+        badge: "Mobile",
         count: cd.appDevelopment?.count ?? 0,
         activeCount: cd.appDevelopment?.activeCount ?? 0,
         pct: Math.round(((cd.appDevelopment?.count ?? 0) / total) * 100),
         icon: Smartphone,
         searchFilter: "App",
-        borderColor: "border-cyan-500/30 hover:border-cyan-500/60",
-        bgGradient: "bg-gradient-to-br from-cyan-500/10 via-cyan-500/5 to-transparent",
-        iconStyle: "bg-cyan-500/15 text-cyan-400 border border-cyan-500/30",
-        barColor: "bg-cyan-500",
-        badgeStyle: "bg-cyan-500/10 text-cyan-300 border border-cyan-500/20",
-        desc: "Mobile UI & Full-Stack Apps",
+        desc: "Mobile UI & Apps",
       },
     ];
   }, [stats?.courseDistribution]);
 
-  const statCards = useMemo(() => [
-    ...(isAdmin ? [{
-      label: "Total Teachers",
-      value: stats?.totalTeachers ?? "—",
-      icon: Users,
-      color: "text-amber-400",
-      bg: "bg-amber-500/10",
-      border: "border-amber-500/20",
-    }] : []),
-    {
-      label: "Active Batches",
-      value: stats?.activeBatches ?? "—",
-      sub: stats?.totalBatches != null ? `of ${stats.totalBatches} total` : "",
-      icon: BookOpen,
-      color: "text-orange-400",
-      bg: "bg-orange-500/10",
-      border: "border-orange-500/20",
-    },
-    {
-      label: "Hours This Week",
-      value: stats?.hoursScheduled ?? "—",
-      sub: stats?.todayClasses != null ? `${stats.todayClasses} classes today` : "",
-      icon: Clock,
-      color: "text-yellow-400",
-      bg: "bg-yellow-500/10",
-      border: "border-yellow-500/20",
-    },
-    ...(isAdmin ? [{
-      label: "Conflicts",
-      value: stats?.conflicts ?? "—",
-      icon: AlertCircle,
-      color: stats?.conflicts > 0 ? "text-red-400" : "text-emerald-400",
-      bg: stats?.conflicts > 0 ? "bg-red-500/10" : "bg-emerald-500/10",
-      border: stats?.conflicts > 0 ? "border-red-500/20" : "border-emerald-500/20",
-    }] : []),
-  ], [isAdmin, stats]);
+  const statCards = useMemo(
+    () => [
+      ...(isAdmin
+        ? [
+            {
+              label: "Total Teachers",
+              value: stats?.totalTeachers ?? "—",
+              icon: Users,
+              isAlert: false,
+              isPositive: false,
+            },
+          ]
+        : []),
+      {
+        label: "Active Batches",
+        value: stats?.activeBatches ?? "—",
+        sub: stats?.totalBatches != null ? `of ${stats.totalBatches} total` : "",
+        icon: BookOpen,
+        isAlert: false,
+        isPositive: false,
+      },
+      {
+        label: "Hours This Week",
+        value: stats?.hoursScheduled ?? "—",
+        sub: stats?.todayClasses != null ? `${stats.todayClasses} classes today` : "",
+        icon: Clock,
+        isAlert: false,
+        isPositive: false,
+      },
+      ...(isAdmin
+        ? [
+            {
+              label: "Conflicts",
+              value: stats?.conflicts ?? "—",
+              icon: AlertCircle,
+              isAlert: (stats?.conflicts ?? 0) > 0,
+              isPositive: stats?.conflicts === 0,
+            },
+          ]
+        : []),
+    ],
+    [isAdmin, stats]
+  );
 
-  const weekData = useMemo(() => stats?.weekData ?? [
-    { day: "Mon", classes: 0 },
-    { day: "Tue", classes: 0 },
-    { day: "Wed", classes: 0 },
-    { day: "Thu", classes: 0 },
-    { day: "Fri", classes: 0 },
-    { day: "Sat", classes: 0 },
-    { day: "Sun", classes: 0 },
-  ], [stats?.weekData]);
+  const weekData = useMemo(
+    () =>
+      stats?.weekData ?? [
+        { day: "Mon", classes: 0 },
+        { day: "Tue", classes: 0 },
+        { day: "Wed", classes: 0 },
+        { day: "Thu", classes: 0 },
+        { day: "Fri", classes: 0 },
+        { day: "Sat", classes: 0 },
+        { day: "Sun", classes: 0 },
+      ],
+    [stats?.weekData]
+  );
 
   const liveTeachers = useMemo(() => stats?.liveTeachers ?? [], [stats?.liveTeachers]);
 
-  const dotColor = (dot: string) => {
-    if (dot === "bg-amber-500") return "bg-amber-500";
-    if (dot === "bg-emerald-500") return "bg-emerald-500";
-    if (dot === "bg-red-500") return "bg-red-500";
-    return "bg-neutral-600";
+  const cardSurfaceStyle = {
+    backgroundColor: "var(--bg-card)",
+    borderColor: "var(--border-primary)",
+    boxShadow: isDark ? "none" : "0 1px 3px 0 rgba(15, 23, 42, 0.04)",
   };
 
   return (
-    <div className="space-y-4 sm:space-y-6 w-full min-w-0">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
+    <div className="space-y-5 sm:space-y-6 w-full min-w-0">
+      {/* Minimal Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl sm:text-2xl font-bold text-white">Dashboard</h1>
-          <p className="text-neutral-400 text-xs sm:text-sm mt-0.5">
-            {new Date().toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" })}
+          <h1 className="text-xl sm:text-2xl font-semibold tracking-tight" style={{ color: "var(--text-primary)" }}>
+            Dashboard
+          </h1>
+          <p className="text-xs sm:text-sm mt-0.5" style={{ color: "var(--text-muted)" }}>
+            {new Date().toLocaleDateString("en-US", {
+              weekday: "long",
+              year: "numeric",
+              month: "long",
+              day: "numeric",
+            })}
           </p>
         </div>
+
         <div className="flex items-center gap-2 self-start sm:self-auto">
-          <div className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/20 rounded-full text-emerald-400 text-xs font-medium">
+          <div
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium"
+            style={{
+              backgroundColor: isDark ? "rgba(16, 185, 129, 0.08)" : "#ECFDF5",
+              borderColor: isDark ? "rgba(16, 185, 129, 0.2)" : "#A7F3D0",
+              color: isDark ? "#34D399" : "#047857",
+            }}
+          >
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-            System Live
+            Live
           </div>
           <button
-            onClick={() => refetch()}
+            type="button"
+            onClick={() => {
+              refetch();
+              queryClient.invalidateQueries({ queryKey: ["demo-conversion"] });
+            }}
             disabled={isRefetching}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-neutral-900 border border-neutral-800 rounded-full text-neutral-400 hover:text-white text-xs font-medium transition-colors cursor-pointer"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors cursor-pointer"
+            style={{
+              backgroundColor: "var(--bg-card)",
+              borderColor: "var(--border-primary)",
+              color: "var(--text-secondary)",
+            }}
           >
-            <RefreshCw className={`w-3 h-3 ${isRefetching ? "animate-spin" : ""}`} />
-            {isRefetching ? "Refreshing..." : "Refresh"}
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefetching ? "animate-spin" : ""}`} />
+            {isRefetching ? "Refreshing…" : "Refresh"}
           </button>
         </div>
       </div>
 
-      {/* Stats */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-4 gap-3 sm:gap-4">
+      {/* Primary KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         {statCards.map((stat, i) => {
           const isActiveBatchesCard = stat.label === "Active Batches";
+          const IconComp = stat.icon;
+          const valueColor = stat.isAlert
+            ? isDark
+              ? "#F87171"
+              : "#B91C1C"
+            : stat.isPositive
+            ? isDark
+              ? "#34D399"
+              : "#047857"
+            : "var(--text-primary)";
+
           return (
-            <motion.div
+            <div
               key={i}
-              initial={{ opacity: 0, y: 16 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: i * 0.08 }}
               onClick={() => {
                 if (isActiveBatchesCard) setShowActiveAnalyticsModal(true);
               }}
-              className={`p-4 sm:p-5 rounded-xl sm:rounded-2xl bg-neutral-900 border ${stat.border} relative overflow-hidden ${
-                isActiveBatchesCard ? "cursor-pointer hover:border-orange-500/50 hover:bg-neutral-800/80 transition-all group shadow-lg shadow-orange-950/10" : ""
+              className={`p-4 sm:p-5 rounded-2xl border transition-colors ${
+                isActiveBatchesCard ? "cursor-pointer group" : ""
               }`}
+              style={cardSurfaceStyle}
             >
-              <div className="flex items-start justify-between mb-3 sm:mb-4">
-                <div className={`p-2 rounded-xl ${stat.bg}`}>
-                  <stat.icon className={`w-5 h-5 ${stat.color}`} />
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <span className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>
+                  {stat.label}
+                </span>
+                <div
+                  className="w-8 h-8 rounded-lg border flex items-center justify-center shrink-0"
+                  style={{
+                    backgroundColor: "var(--bg-card-sub)",
+                    borderColor: "var(--border-primary)",
+                    color: stat.isAlert
+                      ? isDark
+                        ? "#F87171"
+                        : "#B91C1C"
+                      : isDark
+                      ? "#FBBF24"
+                      : "#B45309",
+                  }}
+                >
+                  <IconComp className="w-4 h-4" />
                 </div>
-                {isLoading ? (
-                  <div className="w-4 h-4 border-2 border-neutral-700 border-t-amber-500 rounded-full animate-spin" />
+              </div>
+
+              <div className="text-2xl sm:text-3xl font-bold tabular-nums tracking-tight" style={{ color: valueColor }}>
+                {isLoading ? "—" : stat.value}
+              </div>
+
+              <div className="mt-1.5 flex items-center justify-between gap-2 min-h-[16px]">
+                {stat.sub ? (
+                  <span className="text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
+                    {stat.sub}
+                  </span>
                 ) : (
-                  <TrendingUp className="w-4 h-4 text-neutral-700" />
+                  <span />
                 )}
-              </div>
-              <div className="text-2xl sm:text-3xl font-bold text-white mb-0.5 truncate">
-                {isLoading ? <span className="text-neutral-600 text-lg">—</span> : stat.value}
-              </div>
-              <div className="text-xs text-neutral-500 font-medium flex items-center justify-between">
-                <span className="truncate">{stat.label}</span>
                 {isActiveBatchesCard && (
-                  <span className="text-[10px] text-orange-400 font-semibold group-hover:underline shrink-0 ml-1">
-                    View Analytics →
+                  <span
+                    className="text-[11px] font-medium group-hover:underline shrink-0"
+                    style={{ color: isDark ? "#FBBF24" : "#B45309" }}
+                  >
+                    Analytics →
                   </span>
                 )}
               </div>
-              {stat.sub && <div className="text-[10px] text-neutral-600 mt-0.5 truncate">{stat.sub}</div>}
-            </motion.div>
+            </div>
           );
         })}
       </div>
 
-      {/* Course & Age Group Student Breakdown (Admin) */}
+      {/* Demo Conversion Rate & Admission Analytics */}
+      {canViewDemoConversion && <DemoConversionSection />}
+
+      {/* Student Enrollment by Course */}
       {isAdmin && (
-        <motion.div
-          initial={{ opacity: 0, y: 16 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.2 }}
-          className="bg-neutral-900 border border-neutral-800 rounded-xl sm:rounded-2xl p-4 sm:p-5 space-y-3.5 shadow-sm"
-        >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3 border-b border-neutral-800">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
-                <Layers className="w-4 h-4" />
+        <section className="rounded-2xl border p-4 sm:p-6 space-y-4" style={cardSurfaceStyle}>
+          <div
+            className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-4 border-b"
+            style={{ borderColor: "var(--border-primary)" }}
+          >
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-base font-semibold tracking-tight" style={{ color: "var(--text-primary)" }}>
+                  Student Enrollment by Course
+                </h2>
+                {stats?.courseDistribution && (
+                  <>
+                    <span
+                      className="text-[11px] font-medium px-2 py-0.5 rounded-md border tabular-nums"
+                      style={{
+                        backgroundColor: "var(--bg-card-sub)",
+                        borderColor: "var(--border-primary)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      {stats.courseDistribution.totalStudents} enrolled
+                    </span>
+                    <span
+                      className="text-[11px] font-medium px-2 py-0.5 rounded-md border tabular-nums"
+                      style={{
+                        backgroundColor: isDark ? "rgba(16, 185, 129, 0.08)" : "#ECFDF5",
+                        borderColor: isDark ? "rgba(16, 185, 129, 0.25)" : "#A7F3D0",
+                        color: isDark ? "#34D399" : "#047857",
+                      }}
+                    >
+                      {stats.courseDistribution.totalActiveStudents} active
+                    </span>
+                  </>
+                )}
               </div>
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h2 className="text-sm sm:text-base font-bold text-white">
-                    Student Enrollment by Course &amp; Age Group
-                  </h2>
-                  {stats?.courseDistribution && (
-                    <>
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/20">
-                        {stats.courseDistribution.totalStudents} Enrolled
-                      </span>
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                        {stats.courseDistribution.totalActiveStudents} Active
-                      </span>
-                    </>
-                  )}
-                </div>
-                <p className="text-[11px] text-neutral-400 mt-0.5">
-                  Click any learning track to view and filter enrolled students
-                </p>
-              </div>
+              <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+                Select a learning track to filter students
+              </p>
             </div>
 
-            <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto">
+            <div className="flex items-center gap-2.5 flex-wrap self-start sm:self-auto">
               {stats?.courseDistribution?.other?.count > 0 && (
                 <button
                   type="button"
                   onClick={() => handleCourseFilterClick("")}
-                  className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-neutral-800/80 border border-neutral-700 text-neutral-300 hover:text-white hover:bg-neutral-800 transition-colors cursor-pointer"
-                  title="Students without an assigned course or batch"
+                  className="text-xs font-medium px-2.5 py-1 rounded-lg border transition-colors cursor-pointer"
+                  style={{
+                    backgroundColor: "var(--bg-card-sub)",
+                    borderColor: "var(--border-primary)",
+                    color: "var(--text-secondary)",
+                  }}
                 >
-                  {stats.courseDistribution.other.count} Unassigned
+                  {stats.courseDistribution.other.count} unassigned
                 </button>
               )}
               <Link
                 href="/dashboard/students"
-                className="text-xs text-amber-400 hover:text-amber-300 font-semibold flex items-center gap-1 hover:underline"
+                className="text-xs font-medium flex items-center gap-1 hover:underline"
+                style={{ color: isDark ? "#FBBF24" : "#B45309" }}
               >
-                <span>View All Students</span>
+                <span>All Students</span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </Link>
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-            {isLoading ? (
-              Array.from({ length: 6 }).map((_, idx) => (
-                <div
-                  key={idx}
-                  className="p-3.5 rounded-xl bg-neutral-950/60 border border-neutral-800/80 animate-pulse h-32"
-                />
-              ))
-            ) : (
-              courseCards.map((card) => {
-                const IconComponent = card.icon;
-                return (
+            {isLoading
+              ? Array.from({ length: 6 }).map((_, idx) => (
                   <div
-                    key={card.key}
-                    onClick={() => handleCourseFilterClick(card.searchFilter)}
-                    className={`p-3.5 rounded-xl border ${card.borderColor} ${card.bgGradient} transition-all cursor-pointer group flex flex-col justify-between gap-3 relative overflow-hidden`}
-                  >
-                    <div>
-                      <div className="flex items-start justify-between gap-2 mb-2">
-                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${card.iconStyle}`}>
-                          <IconComponent className="w-4 h-4" />
+                    key={idx}
+                    className="p-3.5 rounded-xl border animate-pulse h-28"
+                    style={{ backgroundColor: "var(--bg-card-sub)", borderColor: "var(--border-primary)" }}
+                  />
+                ))
+              : courseCards.map((card) => {
+                  const IconComponent = card.icon;
+                  return (
+                    <button
+                      type="button"
+                      key={card.key}
+                      onClick={() => handleCourseFilterClick(card.searchFilter)}
+                      className="text-left p-3.5 rounded-xl border transition-colors cursor-pointer group flex flex-col justify-between gap-2.5"
+                      style={{
+                        backgroundColor: "var(--bg-card-sub)",
+                        borderColor: "var(--border-primary)",
+                      }}
+                    >
+                      <div className="w-full space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div
+                            className="w-7 h-7 rounded-lg border flex items-center justify-center shrink-0"
+                            style={{
+                              backgroundColor: "var(--bg-card)",
+                              borderColor: "var(--border-primary)",
+                              color: isDark ? "#FBBF24" : "#B45309",
+                            }}
+                          >
+                            <IconComponent className="w-3.5 h-3.5" />
+                          </div>
+                          <span
+                            className="text-[10px] font-medium px-1.5 py-0.5 rounded border"
+                            style={{
+                              backgroundColor: "var(--bg-card)",
+                              borderColor: "var(--border-primary)",
+                              color: "var(--text-muted)",
+                            }}
+                          >
+                            {card.badge}
+                          </span>
                         </div>
-                        <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md border shrink-0 ${card.badgeStyle}`}>
-                          {card.badge}
-                        </span>
-                      </div>
-                      <h3 className="text-xs font-bold text-white group-hover:text-amber-400 transition-colors truncate">
-                        {card.title}
-                      </h3>
-                      <p className="text-[10px] text-neutral-400 line-clamp-1 mt-0.5">
-                        {card.desc}
-                      </p>
-                    </div>
 
-                    <div className="space-y-1.5 pt-1 border-t border-neutral-800/60">
-                      <div className="flex items-baseline justify-between">
-                        <span className="text-xl sm:text-2xl font-extrabold text-white">
-                          {card.count}
-                        </span>
-                        <span className="text-[10px] font-semibold text-emerald-400">
-                          {card.activeCount} active
-                        </span>
+                        <div>
+                          <h3 className="text-xs font-semibold truncate" style={{ color: "var(--text-primary)" }}>
+                            {card.title}
+                          </h3>
+                          <p className="text-[10px] truncate mt-0.5" style={{ color: "var(--text-muted)" }}>
+                            {card.desc}
+                          </p>
+                        </div>
                       </div>
-                      <div className="w-full bg-neutral-800 h-1 rounded-full overflow-hidden">
+
+                      <div
+                        className="w-full space-y-1.5 pt-2 border-t"
+                        style={{ borderColor: "var(--border-primary)" }}
+                      >
+                        <div className="flex items-baseline justify-between">
+                          <span className="text-xl font-bold tabular-nums" style={{ color: "var(--text-primary)" }}>
+                            {card.count}
+                          </span>
+                          <span
+                            className="text-[10px] font-medium tabular-nums"
+                            style={{ color: isDark ? "#34D399" : "#047857" }}
+                          >
+                            {card.activeCount} active
+                          </span>
+                        </div>
                         <div
-                          className={`h-full ${card.barColor} transition-all duration-500`}
-                          style={{ width: `${Math.max(4, card.pct)}%` }}
-                        />
+                          className="w-full h-1 rounded-full overflow-hidden"
+                          style={{ backgroundColor: "var(--bg-subtle)" }}
+                        >
+                          <div
+                            className="h-full rounded-full transition-all duration-500"
+                            style={{
+                              width: `${Math.max(4, card.pct)}%`,
+                              backgroundColor: isDark ? "#F59E0B" : "#D97706",
+                            }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-[10px]" style={{ color: "var(--text-muted)" }}>
+                          <span className="tabular-nums">{card.pct}% share</span>
+                          <span className="opacity-0 group-hover:opacity-100 transition-opacity font-medium">→</span>
+                        </div>
                       </div>
-                      <div className="flex items-center justify-between text-[10px] text-neutral-500 font-medium">
-                        <span>{card.pct}% of students</span>
-                        <span className="text-amber-400 opacity-0 group-hover:opacity-100 transition-opacity">
-                          View →
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })
-            )}
+                    </button>
+                  );
+                })}
           </div>
-        </motion.div>
+        </section>
       )}
 
-      {/* Charts + Live Status */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6 min-w-0">
+      {/* Operations Row: Weekly Schedule + Live Teacher Status */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-5 min-w-0">
         {/* Weekly Chart */}
-        <motion.div
-          initial={{ opacity: 0, y: 16 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.35 }}
-          className={`${isAdmin ? 'lg:col-span-2' : 'lg:col-span-3'} bg-neutral-900 border border-neutral-800 rounded-xl sm:rounded-2xl p-4 sm:p-6 min-w-0`}
+        <div
+          className={`${isAdmin ? "lg:col-span-2" : "lg:col-span-3"} rounded-2xl border p-4 sm:p-6 min-w-0`}
+          style={cardSurfaceStyle}
         >
-          <div className="flex items-center justify-between mb-4 sm:mb-6">
+          <div className="flex items-center justify-between mb-4 sm:mb-5">
             <div>
-              <h3 className="font-semibold text-white text-sm sm:text-base">Weekly Classes</h3>
-              <p className="text-xs text-neutral-500">Total classes scheduled this week</p>
+              <h3 className="font-semibold text-sm sm:text-base" style={{ color: "var(--text-primary)" }}>
+                Weekly Classes
+              </h3>
+              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                Scheduled sessions for the current week
+              </p>
             </div>
-            <div className="flex items-center gap-1.5 text-xs text-amber-400 font-medium">
+            <div
+              className="flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-lg border"
+              style={{
+                backgroundColor: "var(--bg-card-sub)",
+                borderColor: "var(--border-primary)",
+                color: isDark ? "#FBBF24" : "#B45309",
+              }}
+            >
               <Calendar className="w-3.5 h-3.5" />
               This Week
             </div>
           </div>
-          <div className="h-48 sm:h-56 w-full min-w-0">
+          <div className="h-52 sm:h-60 w-full min-w-0">
             {isLoading ? (
               <div className="h-full flex items-center justify-center">
-                <div className="w-6 h-6 border-2 border-amber-500 border-t-transparent rounded-full animate-spin" />
+                <div className="w-5 h-5 border-2 border-amber-500 border-t-transparent rounded-full animate-spin" />
               </div>
             ) : (
               <WeeklyClassesChart weekData={weekData} />
             )}
           </div>
-        </motion.div>
+        </div>
 
         {/* Live Teacher Status */}
         {isAdmin && (
-          <motion.div
-            initial={{ opacity: 0, y: 16 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.45 }}
-            className="bg-neutral-900 border border-neutral-800 rounded-xl sm:rounded-2xl p-4 sm:p-6 flex flex-col min-w-0"
-          >
-          <div className="flex items-center justify-between mb-5">
-            <div>
-              <h3 className="font-semibold text-white">Live Status & Timings</h3>
-              <p className="text-[10px] text-neutral-500">Real-time availability</p>
+          <div className="rounded-2xl border p-4 sm:p-6 flex flex-col min-w-0" style={cardSurfaceStyle}>
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="font-semibold text-sm sm:text-base" style={{ color: "var(--text-primary)" }}>
+                  Live Teachers
+                </h3>
+                <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  Current session availability
+                </p>
+              </div>
+              <Link
+                href="/dashboard/teachers"
+                className="text-xs font-medium px-2.5 py-1 rounded-lg border transition-colors"
+                style={{
+                  backgroundColor: "var(--bg-card-sub)",
+                  borderColor: "var(--border-primary)",
+                  color: isDark ? "#FBBF24" : "#B45309",
+                }}
+              >
+                Timings →
+              </Link>
             </div>
-            <Link
-              href="/dashboard/teachers"
-              className="text-[11px] px-2.5 py-1 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20 font-medium hover:bg-amber-500/20 transition-colors flex items-center gap-1"
-            >
-              Timing Table →
-            </Link>
-          </div>
 
-          <div className="flex-1 space-y-2 overflow-y-auto">
-            {isLoading ? (
-              <div className="py-8 text-center">
-                <div className="w-5 h-5 border-2 border-amber-500 border-t-transparent rounded-full animate-spin mx-auto mb-2" />
-                <p className="text-xs text-neutral-600">Loading teachers...</p>
-              </div>
-            ) : liveTeachers.length === 0 ? (
-              <div className="py-8 text-center">
-                <p className="text-xs text-neutral-600">No teachers found</p>
-              </div>
-            ) : (
-              <>
-                {(showAllLiveTeachers ? liveTeachers : liveTeachers.slice(0, 4)).map((t: any, i: number) => (
-                  <div
-                    key={t._id || i}
-                    className="flex items-center justify-between py-2.5 px-3 rounded-xl bg-neutral-800/50 hover:bg-neutral-800 transition-colors"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="w-7 h-7 rounded-full brand-gradient flex items-center justify-center text-xs font-bold text-black shrink-0">
-                        {t.name.charAt(0)}
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-xs font-medium text-white truncate">{t.name}</p>
-                        <p className="text-[10px] text-neutral-500 truncate">{t.subject}</p>
-                      </div>
-                    </div>
-                    <div className="flex flex-col items-end gap-0.5">
-                      <div className="flex items-center gap-1.5">
-                        <div className={`w-1.5 h-1.5 rounded-full ${dotColor(t.dot)} ${t.dot === "bg-amber-500" ? "animate-pulse" : ""}`} />
-                        <span className={`text-[10px] font-medium whitespace-nowrap ${
-                          t.status === "In Class"  ? "text-amber-400 font-semibold"   :
-                          t.status === "Class Starting Soon" ? "text-amber-300 font-semibold" :
-                          t.status === "Available" ? "text-emerald-400" :
-                          "text-neutral-400"
-                        }`}>
-                          {t.status}
-                        </span>
-                      </div>
-                      {t.status === "In Class" && t.minutesLeft !== null && t.minutesLeft !== undefined ? (
-                        <span className="text-[9px] text-amber-400 font-mono bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20 font-semibold">
-                          ⏳ {t.minutesLeft}m left
-                        </span>
-                      ) : t.startsInMinutes !== null && t.startsInMinutes !== undefined && t.startsInMinutes <= 60 ? (
-                        <span className="text-[9px] text-amber-300 font-mono bg-amber-500/20 px-1.5 py-0.5 rounded border border-amber-500/30 font-bold animate-pulse">
-                          ⏱️ Starts in {t.startsInMinutes}m
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                ))}
+            <div className="flex-1 space-y-2 overflow-y-auto">
+              {isLoading ? (
+                <div className="py-10 text-center">
+                  <div className="w-5 h-5 border-2 border-amber-500 border-t-transparent rounded-full animate-spin mx-auto mb-2" />
+                  <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    Loading teachers…
+                  </p>
+                </div>
+              ) : liveTeachers.length === 0 ? (
+                <div className="py-10 text-center">
+                  <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    No teachers found
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {(showAllLiveTeachers ? liveTeachers : liveTeachers.slice(0, 4)).map((t: any, i: number) => {
+                    const statusColor =
+                      t.status === "In Class" || t.status === "Class Starting Soon"
+                        ? isDark
+                          ? "#FBBF24"
+                          : "#B45309"
+                        : t.status === "Available"
+                        ? isDark
+                          ? "#34D399"
+                          : "#047857"
+                        : "var(--text-muted)";
 
-                {liveTeachers.length > 4 && (
-                  <button
-                    onClick={() => setShowAllLiveTeachers(!showAllLiveTeachers)}
-                    className="w-full mt-3 py-2 text-center text-xs text-amber-400 font-medium bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/20 rounded-xl transition-colors flex items-center justify-center gap-1.5"
-                  >
-                    {showAllLiveTeachers ? (
-                      <>
-                        View Less <ChevronUp className="w-3.5 h-3.5" />
-                      </>
-                    ) : (
-                      <>
-                        View More ({liveTeachers.length - 4} more) <ChevronDown className="w-3.5 h-3.5" />
-                      </>
-                    )}
-                  </button>
-                )}
-              </>
-            )}
+                    const dotBg =
+                      t.status === "In Class" || t.status === "Class Starting Soon"
+                        ? "#F59E0B"
+                        : t.status === "Available"
+                        ? "#10B981"
+                        : isDark
+                        ? "#525252"
+                        : "#9CA3AF";
+
+                    return (
+                      <div
+                        key={t._id || i}
+                        className="flex items-center justify-between py-2.5 px-3 rounded-xl border transition-colors"
+                        style={{
+                          backgroundColor: "var(--bg-card-sub)",
+                          borderColor: "var(--border-primary)",
+                        }}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div
+                            className="w-7 h-7 rounded-full border flex items-center justify-center text-xs font-semibold shrink-0"
+                            style={{
+                              backgroundColor: isDark ? "rgba(245, 158, 11, 0.14)" : "#FFF7E6",
+                              borderColor: isDark ? "rgba(245, 158, 11, 0.3)" : "#FDE68A",
+                              color: isDark ? "#FBBF24" : "#B45309",
+                            }}
+                          >
+                            {t.name.charAt(0)}
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium truncate" style={{ color: "var(--text-primary)" }}>
+                              {t.name}
+                            </p>
+                            <p className="text-[10px] truncate" style={{ color: "var(--text-muted)" }}>
+                              {t.subject}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col items-end gap-0.5 shrink-0 ml-2">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                t.status === "In Class" ? "animate-pulse" : ""
+                              }`}
+                              style={{ backgroundColor: dotBg }}
+                            />
+                            <span className="text-[11px] font-medium whitespace-nowrap" style={{ color: statusColor }}>
+                              {t.status}
+                            </span>
+                          </div>
+                          {t.status === "In Class" && t.minutesLeft != null ? (
+                            <span className="text-[10px] font-mono tabular-nums" style={{ color: statusColor }}>
+                              {t.minutesLeft}m left
+                            </span>
+                          ) : t.startsInMinutes != null && t.startsInMinutes <= 60 ? (
+                            <span className="text-[10px] font-mono tabular-nums" style={{ color: statusColor }}>
+                              in {t.startsInMinutes}m
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {liveTeachers.length > 4 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllLiveTeachers(!showAllLiveTeachers)}
+                      className="w-full mt-2 py-2 text-center text-xs font-medium rounded-xl border transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                      style={{
+                        backgroundColor: "var(--bg-card-sub)",
+                        borderColor: "var(--border-primary)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      {showAllLiveTeachers ? (
+                        <>
+                          Show less <ChevronUp className="w-3.5 h-3.5" />
+                        </>
+                      ) : (
+                        <>
+                          Show all ({liveTeachers.length - 4} more) <ChevronDown className="w-3.5 h-3.5" />
+                        </>
+                      )}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
           </div>
-        </motion.div>
         )}
       </div>
 
