@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/axios";
+import { useTheme } from "@/context/ThemeContext";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Cpu,
@@ -85,6 +86,7 @@ interface CleanupLogItem {
   action: string;
   detail: string;
   status: "success" | "warning" | "info";
+  kind?: "audit" | "cleanup" | "config";
 }
 
 const DEFAULT_CONFIG: CacheConfig = {
@@ -97,6 +99,7 @@ const DEFAULT_CONFIG: CacheConfig = {
 };
 
 export default function SystemOptimizationDashboard() {
+  const { isDark } = useTheme();
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<"memory" | "code" | "dependencies" | "sql" | "history">("memory");
   const [patternInput, setPatternInput] = useState("");
@@ -117,35 +120,26 @@ export default function SystemOptimizationDashboard() {
     onExecute?: () => void;
   } | null>(null);
 
-  // Config form state
   const [configForm, setConfigForm] = useState<CacheConfig>(DEFAULT_CONFIG);
   const [isConfigDirty, setIsConfigDirty] = useState(false);
-  const [configSuccessMsg, setConfigSuccessMsg] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<{ text: string; tone: "success" | "warning" } | null>(null);
 
-  const [cleanupLogs, setCleanupLogs] = useState<CleanupLogItem[]>([
-    {
-      id: "init-1",
-      timestamp: new Date().toLocaleTimeString(),
-      action: "System Initialized",
-      detail: "Memory & Cache Optimization loaded with verified safe defaults.",
-      status: "info"
-    }
-  ]);
-
-  const addLog = (action: string, detail: string, status: "success" | "warning" | "info" = "success") => {
-    setCleanupLogs(prev => [
-      {
-        id: Math.random().toString(36).substring(2, 9),
-        timestamp: new Date().toLocaleTimeString(),
-        action,
-        detail,
-        status
-      },
-      ...prev.slice(0, 49) // Keep last 50 logs
-    ]);
+  const showNotice = (text: string, tone: "success" | "warning" = "success") => {
+    setStatusNotice({ text, tone });
+    setTimeout(() => setStatusNotice((prev) => (prev?.text === text ? null : prev)), 4000);
   };
 
-  // 1. Fetch live memory metrics
+  // Theme-adaptive accent palette (high contrast in both Light and Dark themes)
+  const accentAmber = isDark ? "#FBBF24" : "#B45309";
+  const accentAmberBg = isDark ? "rgba(245, 158, 11, 0.12)" : "#FFF7E6";
+  const accentAmberBorder = isDark ? "rgba(245, 158, 11, 0.30)" : "#FDE68A";
+  const accentEmerald = isDark ? "#34D399" : "#047857";
+  const accentEmeraldBg = isDark ? "rgba(16, 185, 129, 0.12)" : "#ECFDF5";
+  const accentEmeraldBorder = isDark ? "rgba(16, 185, 129, 0.28)" : "#A7F3D0";
+  const accentSky = isDark ? "#38BDF8" : "#0369A1";
+  const accentDanger = isDark ? "#F87171" : "#B91C1C";
+
+  // 1. Live memory metrics
   const { data: metrics, isLoading, isFetching, refetch } = useQuery<MemoryMetrics>({
     queryKey: ["admin-memory-metrics"],
     queryFn: async () => (await api.get("/stats/memory")).data,
@@ -153,102 +147,119 @@ export default function SystemOptimizationDashboard() {
     staleTime: 5_000,
   });
 
-  // Sync server config into local form if user hasn't modified it
+  // 2. Persisted audit & cleanup history from backend
+  const { data: historyData, isFetching: isHistoryFetching } = useQuery<{ logs: CleanupLogItem[] }>({
+    queryKey: ["admin-cleanup-history"],
+    queryFn: async () => (await api.get("/stats/audit/history")).data,
+    staleTime: 10_000,
+  });
+
+  const cleanupLogs = historyData?.logs || [];
+
   useEffect(() => {
     if (metrics?.config && !isConfigDirty) {
       setConfigForm(metrics.config);
     }
   }, [metrics?.config, isConfigDirty]);
 
-  // 2. Prune cache mutation
+  const invalidateDashboardQueries = () => {
+    queryClient.invalidateQueries({ queryKey: ["admin-memory-metrics"] });
+    queryClient.invalidateQueries({ queryKey: ["admin-cleanup-history"] });
+  };
+
   const pruneMutation = useMutation({
     mutationFn: async () => (await api.post("/stats/cache/prune")).data,
     onSuccess: (data) => {
-      queryClient.invalidateQueries({ queryKey: ["admin-memory-metrics"] });
-      const detail = `Pruned ${data.prunedCount || 0} expired memory entries & ${data.prunedDiskFiles || 0} disk files (${((data.freedDiskBytes || 0) / 1024).toFixed(1)} KB freed).`;
-      addLog("Expired Entries Pruned", detail, "success");
+      invalidateDashboardQueries();
+      showNotice(
+        `Pruned ${data.prunedCount || 0} expired entries & ${data.prunedDiskFiles || 0} disk files.`
+      );
     },
     onError: (err: any) => {
-      addLog("Prune Failed", err.response?.data?.message || err.message, "warning");
-    }
+      showNotice(err.response?.data?.message || err.message, "warning");
+    },
   });
 
-  // 3. Clear cache mutation
   const clearMutation = useMutation({
     mutationFn: async (payload: { target: "all" | "l1" | "disk" | "pattern"; pattern?: string }) =>
       (await api.post("/stats/cache/clear", payload)).data,
     onSuccess: (data, variables) => {
-      queryClient.invalidateQueries({ queryKey: ["admin-memory-metrics"] });
-      const detail = variables.target === "pattern"
-        ? `Cleared pattern '${variables.pattern}' (${data.l1ClearedCount || 0} keys freed).`
-        : variables.target === "disk"
-        ? `Freed ${((data.diskFreedBytes || 0) / 1024).toFixed(1)} KB across ${data.diskDeletedFiles || 0} disk files.`
-        : `L1 memory & L2 disk cache completely flushed.`;
-      addLog(`Cache Cleared (${variables.target})`, detail, "success");
+      invalidateDashboardQueries();
+      const msg =
+        variables.pattern
+          ? `Cleared pattern '${variables.pattern}' (${data.l1ClearedCount || 0} keys).`
+          : variables.target === "disk"
+          ? `Cleared ${data.diskDeletedFiles || 0} disk cache files.`
+          : "In-memory cache cleared cleanly.";
+      showNotice(msg);
       setConfirmModal(null);
     },
     onError: (err: any) => {
-      addLog("Clear Failed", err.response?.data?.message || err.message, "warning");
+      showNotice(err.response?.data?.message || err.message, "warning");
       setConfirmModal(null);
-    }
+    },
   });
 
-  // 4. Update configuration mutation
   const configMutation = useMutation({
     mutationFn: async (payload: Partial<CacheConfig> & { resetToDefaults?: boolean }) =>
       (await api.put("/stats/cache/config", payload)).data,
     onSuccess: (data) => {
-      queryClient.invalidateQueries({ queryKey: ["admin-memory-metrics"] });
-      if (data.config) {
-        setConfigForm(data.config);
-      }
+      invalidateDashboardQueries();
+      if (data.config) setConfigForm(data.config);
       setIsConfigDirty(false);
-      setConfigSuccessMsg(data.message || "Memory optimization configuration saved.");
-      setTimeout(() => setConfigSuccessMsg(null), 4000);
-      addLog("Configuration Saved", `Capacity: ${data.config?.capacity || configForm.capacity}, Cleanup: ${data.config?.cleanupIntervalSeconds || configForm.cleanupIntervalSeconds}s, Retain: ${data.config?.diskCacheMaxAgeHours || configForm.diskCacheMaxAgeHours}h.`, "success");
+      showNotice(data.message || "Memory optimization configuration saved.");
     },
     onError: (err: any) => {
-      addLog("Config Save Failed", err.response?.data?.message || err.message, "warning");
-    }
+      showNotice(err.response?.data?.message || err.message, "warning");
+    },
   });
 
-  // 5. Memory compaction / Garbage collector mutation
   const gcMutation = useMutation({
     mutationFn: async () => (await api.post("/stats/memory/gc")).data,
     onSuccess: (data) => {
-      queryClient.invalidateQueries({ queryKey: ["admin-memory-metrics"] });
+      invalidateDashboardQueries();
       const freedMb = ((data.heapFreedBytes || 0) / (1024 * 1024)).toFixed(1);
-      const detail = `Freed ${freedMb} MB heap • Pruned ${data.prunedL1Entries || 0} L1 entries • Cleaned ${data.prunedDiskFiles || 0} disk files.${data.gcTriggered ? " (V8 GC executed)" : ""}`;
-      addLog("Memory Optimization Executed", detail, "success");
+      showNotice(`Compacted cache (${data.prunedL1Entries || 0} pruned), ${freedMb} MB heap delta.`);
     },
     onError: (err: any) => {
-      addLog("Optimization Failed", err.response?.data?.message || err.message, "warning");
-    }
+      showNotice(err.response?.data?.message || err.message, "warning");
+    },
   });
 
-  // 5b. Execute approved system cleanup mutation
   const executeCleanupMutation = useMutation({
     mutationFn: async (payload: { action: string; targetId?: string }) =>
       (await api.post("/stats/audit/execute", payload)).data,
-    onSuccess: (data, variables) => {
+    onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["admin-system-audit"] });
-      queryClient.invalidateQueries({ queryKey: ["admin-memory-metrics"] });
-      addLog(`Cleanup Executed (${variables.action})`, data.message || "Cleanup completed successfully.", "success");
+      invalidateDashboardQueries();
+      showNotice(data.message || "Cleanup operation processed.");
       setConfirmModal(null);
       setPreviewModal(null);
     },
     onError: (err: any) => {
-      addLog("Cleanup Failed", err.response?.data?.message || err.message, "warning");
+      showNotice(err.response?.data?.message || err.message, "warning");
       setConfirmModal(null);
-    }
+    },
   });
 
-  // 6. Live automated audit query
+  const clearHistoryMutation = useMutation({
+    mutationFn: async () => (await api.delete("/stats/audit/history")).data,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["admin-cleanup-history"] });
+      showNotice("Audit history cleared.");
+    },
+  });
+
+  // Live automated audit query (read-only inspection)
   const { data: auditData, isFetching: isAuditing, refetch: refetchAudit } = useQuery({
     queryKey: ["admin-system-audit"],
-    queryFn: async () => (await api.get("/stats/audit")).data,
+    queryFn: async () => {
+      const res = (await api.get("/stats/audit")).data;
+      queryClient.invalidateQueries({ queryKey: ["admin-cleanup-history"] });
+      return res;
+    },
     enabled: activeTab === "code" || activeTab === "dependencies" || activeTab === "sql",
-    staleTime: 60 * 1000,
+    staleTime: 60_000,
   });
 
   const formatBytes = (bytes?: number) => {
@@ -266,39 +277,92 @@ export default function SystemOptimizationDashboard() {
     return `${m}m ${seconds % 60}s`;
   };
 
-  const heapPct = metrics?.heapTotalBytes && metrics?.heapUsedBytes
-    ? Math.min(100, Math.round((metrics.heapUsedBytes / metrics.heapTotalBytes) * 100))
-    : 0;
+  const formatTimestamp = (iso: string) => {
+    try {
+      return new Date(iso).toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        dateStyle: "short",
+        timeStyle: "medium",
+      });
+    } catch {
+      return iso;
+    }
+  };
+
+  const heapPct =
+    metrics?.heapTotalBytes && metrics?.heapUsedBytes
+      ? Math.min(100, Math.round((metrics.heapUsedBytes / metrics.heapTotalBytes) * 100))
+      : 0;
 
   const currentCapacity = metrics?.l1Cache?.capacity || configForm.capacity;
   const currentNamespaceCounts = metrics?.l1Cache?.namespaceCounts || {};
 
+  const cardSurfaceStyle: React.CSSProperties = {
+    backgroundColor: "var(--bg-card)",
+    borderColor: "var(--border-primary)",
+    boxShadow: isDark ? "none" : "0 1px 3px 0 rgba(15, 23, 42, 0.04)",
+  };
+
+  const subCardStyle: React.CSSProperties = {
+    backgroundColor: "var(--bg-card-sub)",
+    borderColor: "var(--border-primary)",
+  };
+
+  const inputStyle: React.CSSProperties = {
+    backgroundColor: "var(--bg-card)",
+    borderColor: "var(--border-secondary)",
+    color: "var(--text-primary)",
+  };
+
   return (
-    <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 sm:p-6 space-y-6">
+    <div className="rounded-2xl border p-4 sm:p-6 space-y-6 transition-colors" style={cardSurfaceStyle}>
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-neutral-800 pb-5">
+      <div
+        className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b pb-5"
+        style={{ borderColor: "var(--border-primary)" }}
+      >
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-500 shrink-0">
+          <div
+            className="w-10 h-10 rounded-xl border flex items-center justify-center shrink-0"
+            style={{
+              backgroundColor: accentAmberBg,
+              borderColor: accentAmberBorder,
+              color: accentAmber,
+            }}
+          >
             <Cpu className="w-5 h-5" />
           </div>
           <div>
-            <h3 className="font-bold text-white text-base sm:text-lg flex items-center gap-2">
-              Memory Optimization & System Health
-              <span className="bg-emerald-500/10 text-emerald-400 text-xs px-2 py-0.5 rounded-full font-medium border border-emerald-500/20 flex items-center gap-1">
+            <h3 className="font-bold text-base sm:text-lg flex items-center gap-2 flex-wrap" style={{ color: "var(--text-primary)" }}>
+              Memory Optimization &amp; System Audit
+              <span
+                className="text-xs px-2 py-0.5 rounded-full font-medium border flex items-center gap-1"
+                style={{
+                  backgroundColor: accentEmeraldBg,
+                  borderColor: accentEmeraldBorder,
+                  color: accentEmerald,
+                }}
+              >
                 <Check className="w-3 h-3" /> Safe Defaults Active
               </span>
             </h3>
-            <p className="text-xs sm:text-sm text-neutral-400">
-              Manage runtime memory, LRU cache capacity, automated cleanup schedules, and system audits
+            <p className="text-xs sm:text-sm" style={{ color: "var(--text-muted)" }}>
+              Monitor runtime memory, manage cache eviction, inspect architecture/SQL audits, and track cleanup history
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2">
           <button
+            type="button"
             onClick={() => gcMutation.mutate()}
             disabled={gcMutation.isPending}
-            className="flex items-center gap-1.5 px-3 py-2 bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 rounded-xl text-xs font-semibold border border-amber-500/30 transition-all disabled:opacity-50"
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-opacity hover:opacity-90 disabled:opacity-50"
+            style={{
+              backgroundColor: accentAmberBg,
+              borderColor: accentAmberBorder,
+              color: accentAmber,
+            }}
             title="Run memory compaction, prune expired cache, and trigger garbage collection"
           >
             <Sparkles className={`w-3.5 h-3.5 ${gcMutation.isPending ? "animate-spin" : ""}`} />
@@ -306,21 +370,51 @@ export default function SystemOptimizationDashboard() {
           </button>
 
           <button
+            type="button"
             onClick={() => {
               refetch();
-              addLog("Metrics Refreshed", "Live memory & cache metrics refreshed manually.", "info");
+              queryClient.invalidateQueries({ queryKey: ["admin-cleanup-history"] });
+              showNotice("Live memory & cache metrics refreshed.");
             }}
             disabled={isFetching}
-            className="flex items-center gap-2 px-3 py-2 bg-neutral-800 hover:bg-neutral-700/80 text-neutral-300 hover:text-white rounded-xl text-xs font-medium border border-neutral-700/60 transition-colors disabled:opacity-50"
+            className="flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium border transition-colors disabled:opacity-50"
+            style={{
+              backgroundColor: "var(--bg-subtle)",
+              borderColor: "var(--border-secondary)",
+              color: "var(--text-primary)",
+            }}
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? "animate-spin text-amber-500" : ""}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? "animate-spin" : ""}`} />
             {isFetching ? "Refreshing..." : "Refresh"}
           </button>
         </div>
       </div>
 
-      {/* Tabs */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1 border-b border-neutral-800/80 text-xs font-semibold">
+      {/* Transient Feedback Banner */}
+      <AnimatePresence>
+        {statusNotice && (
+          <motion.div
+            initial={{ opacity: 0, y: -4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            className="border text-xs px-3.5 py-2.5 rounded-xl flex items-center gap-2"
+            style={{
+              backgroundColor: statusNotice.tone === "success" ? accentEmeraldBg : accentAmberBg,
+              borderColor: statusNotice.tone === "success" ? accentEmeraldBorder : accentAmberBorder,
+              color: statusNotice.tone === "success" ? accentEmerald : accentAmber,
+            }}
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{statusNotice.text}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Navigation Tabs */}
+      <div
+        className="flex items-center gap-1.5 overflow-x-auto pb-2 border-b text-xs font-semibold"
+        style={{ borderColor: "var(--border-primary)" }}
+      >
         {[
           { id: "memory", label: "Memory Optimization", icon: Activity },
           { id: "code", label: "Code Audit", icon: FileCode2 },
@@ -333,12 +427,22 @@ export default function SystemOptimizationDashboard() {
           return (
             <button
               key={tab.id}
+              type="button"
               onClick={() => setActiveTab(tab.id as any)}
-              className={`flex items-center gap-2 px-3.5 py-2 rounded-xl transition-all whitespace-nowrap ${
+              className="flex items-center gap-2 px-3.5 py-2 rounded-xl border transition-all whitespace-nowrap"
+              style={
                 isActive
-                  ? "bg-amber-500/10 text-amber-400 border border-amber-500/30 shadow-sm"
-                  : "text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800/60 border border-transparent"
-              }`}
+                  ? {
+                      backgroundColor: accentAmberBg,
+                      borderColor: accentAmberBorder,
+                      color: accentAmber,
+                    }
+                  : {
+                      backgroundColor: "transparent",
+                      borderColor: "transparent",
+                      color: "var(--text-secondary)",
+                    }
+              }
             >
               <Icon className="w-3.5 h-3.5" />
               {tab.label}
@@ -347,132 +451,144 @@ export default function SystemOptimizationDashboard() {
         })}
       </div>
 
-      {/* TAB CONTENT: 1. MEMORY OPTIMIZATION */}
+      {/* TAB 1: MEMORY OPTIMIZATION */}
       {activeTab === "memory" && (
         <div className="space-y-6">
-          {/* Key Metric KPI Cards */}
+          {/* KPI Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
             {/* Heap Used */}
-            <div className="bg-neutral-800/50 border border-neutral-800 rounded-xl p-4 space-y-2">
-              <div className="flex items-center justify-between text-xs text-neutral-400">
+            <div className="rounded-xl border p-4 space-y-2" style={subCardStyle}>
+              <div className="flex items-center justify-between text-xs" style={{ color: "var(--text-secondary)" }}>
                 <span className="flex items-center gap-1.5">
-                  <Server className="w-3.5 h-3.5 text-amber-500" />
+                  <Server className="w-3.5 h-3.5" style={{ color: accentAmber }} />
                   Node.js Heap
                 </span>
-                <span className="font-mono text-[11px] text-neutral-500">{heapPct}%</span>
+                <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  {heapPct}%
+                </span>
               </div>
-              <p className="text-xl font-bold text-white font-mono">
+              <p className="text-xl font-bold font-mono" style={{ color: "var(--text-primary)" }}>
                 {isLoading ? "..." : formatBytes(metrics?.heapUsedBytes)}
               </p>
-              <div className="w-full bg-neutral-700/40 rounded-full h-1.5 overflow-hidden">
+              <div className="w-full rounded-full h-1.5 overflow-hidden" style={{ backgroundColor: "var(--bg-subtle)" }}>
                 <div
-                  className="bg-amber-500 h-1.5 rounded-full transition-all duration-500"
-                  style={{ width: `${heapPct}%` }}
+                  className="h-1.5 rounded-full transition-all duration-500"
+                  style={{ width: `${heapPct}%`, backgroundColor: "var(--primary-accent)" }}
                 />
               </div>
-              <p className="text-[11px] text-neutral-500">
-                Total Allocated: {formatBytes(metrics?.heapTotalBytes)} • RSS: {formatBytes(metrics?.rssBytes)}
+              <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Total: {formatBytes(metrics?.heapTotalBytes)} • RSS: {formatBytes(metrics?.rssBytes)}
               </p>
             </div>
 
-            {/* L1 In-Memory Cache Entries */}
-            <div className="bg-neutral-800/50 border border-neutral-800 rounded-xl p-4 space-y-2">
-              <div className="flex items-center justify-between text-xs text-neutral-400">
+            {/* L1 Cache */}
+            <div className="rounded-xl border p-4 space-y-2" style={subCardStyle}>
+              <div className="flex items-center justify-between text-xs" style={{ color: "var(--text-secondary)" }}>
                 <span className="flex items-center gap-1.5">
-                  <Zap className="w-3.5 h-3.5 text-emerald-400" />
+                  <Zap className="w-3.5 h-3.5" style={{ color: accentEmerald }} />
                   L1 In-Memory LRU Cache
                 </span>
-                <span className="font-mono text-[11px] text-emerald-400">
+                <span className="font-mono text-[11px]" style={{ color: accentEmerald }}>
                   {metrics?.l1Cache?.size || 0} / {currentCapacity}
                 </span>
               </div>
-              <p className="text-xl font-bold text-white font-mono">
+              <p className="text-xl font-bold font-mono" style={{ color: "var(--text-primary)" }}>
                 {isLoading ? "..." : `${metrics?.l1Cache?.size || 0} keys`}
               </p>
-              <p className="text-[11px] text-neutral-500">
+              <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                 Hit Ratio: {metrics?.l1Cache?.hitRatio || 0}% ({metrics?.l1Cache?.hits || 0} hits / {metrics?.l1Cache?.misses || 0} misses)
               </p>
-              <p className="text-[10px] text-neutral-500 font-mono">
-                Pruned: {metrics?.l1Cache?.expiredPruned || 0} • Evicted: {metrics?.l1Cache?.evictions || 0} • Pressure: {metrics?.l1Cache?.pressureEvictions || 0}
+              <p className="text-[10px] font-mono" style={{ color: "var(--text-muted)" }}>
+                Pruned: {metrics?.l1Cache?.expiredPruned || 0} • Evicted: {metrics?.l1Cache?.evictions || 0}
               </p>
             </div>
 
             {/* L2 Disk Cache */}
-            <div className="bg-neutral-800/50 border border-neutral-800 rounded-xl p-4 space-y-2">
-              <div className="flex items-center justify-between text-xs text-neutral-400">
+            <div className="rounded-xl border p-4 space-y-2" style={subCardStyle}>
+              <div className="flex items-center justify-between text-xs" style={{ color: "var(--text-secondary)" }}>
                 <span className="flex items-center gap-1.5">
-                  <HardDrive className="w-3.5 h-3.5 text-blue-400" />
+                  <HardDrive className="w-3.5 h-3.5" style={{ color: accentSky }} />
                   L2 Disk Fallback Cache
                 </span>
-                <span className="font-mono text-[11px] text-blue-400">
+                <span className="font-mono text-[11px]" style={{ color: accentSky }}>
                   {metrics?.l2DiskCache?.fileCount || 0} files
                 </span>
               </div>
-              <p className="text-xl font-bold text-white font-mono">
-                {isLoading ? "..." : `${(((metrics?.l2DiskCache?.totalSizeBytes || 0) / 1024)).toFixed(1)} KB`}
+              <p className="text-xl font-bold font-mono" style={{ color: "var(--text-primary)" }}>
+                {isLoading ? "..." : `${((metrics?.l2DiskCache?.totalSizeBytes || 0) / 1024).toFixed(1)} KB`}
               </p>
-              <p className="text-[11px] text-neutral-500">
-                Max Retention: {metrics?.config?.diskCacheMaxAgeHours || configForm.diskCacheMaxAgeHours}h
+              <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Retention: {metrics?.config?.diskCacheMaxAgeHours || configForm.diskCacheMaxAgeHours}h
               </p>
-              <p className="text-[10px] text-neutral-500">
-                Expired disk files pruned: {metrics?.l2DiskCache?.expiredPruned || 0}
+              <p className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                Expired pruned: {metrics?.l2DiskCache?.expiredPruned || 0}
               </p>
             </div>
 
-            {/* Server Uptime */}
-            <div className="bg-neutral-800/50 border border-neutral-800 rounded-xl p-4 space-y-2">
-              <div className="flex items-center justify-between text-xs text-neutral-400">
+            {/* Server Health */}
+            <div className="rounded-xl border p-4 space-y-2" style={subCardStyle}>
+              <div className="flex items-center justify-between text-xs" style={{ color: "var(--text-secondary)" }}>
                 <span className="flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5 text-purple-400" />
+                  <ShieldCheck className="w-3.5 h-3.5" style={{ color: isDark ? "#C084FC" : "#7E22CE" }} />
                   Server Health
                 </span>
-                <span className="font-mono text-[11px] text-purple-400">
+                <span className="font-mono text-[11px]" style={{ color: isDark ? "#C084FC" : "#7E22CE" }}>
                   {metrics?.nodeVersion || "Node.js"}
                 </span>
               </div>
-              <p className="text-xl font-bold text-white font-mono">
+              <p className="text-xl font-bold font-mono" style={{ color: "var(--text-primary)" }}>
                 {isLoading ? "..." : formatUptime(metrics?.uptimeSeconds)}
               </p>
-              <p className="text-[11px] text-neutral-500">
+              <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                 Timezone: Asia/Kolkata
               </p>
-              <p className="text-[10px] text-neutral-500">
+              <p className="text-[10px]" style={{ color: "var(--text-muted)" }}>
                 Auto-cleanup: Every {metrics?.config?.cleanupIntervalSeconds || configForm.cleanupIntervalSeconds}s
               </p>
             </div>
           </div>
 
-          {/* Active Cache Namespaces Inspector */}
+          {/* Active Cache Namespaces */}
           {Object.keys(currentNamespaceCounts).length > 0 && (
-            <div className="bg-neutral-800/25 border border-neutral-800/70 rounded-xl p-3.5 space-y-2">
-              <div className="flex items-center justify-between text-xs text-neutral-400">
-                <span className="flex items-center gap-1.5 font-medium text-neutral-300">
-                  <Layers className="w-3.5 h-3.5 text-amber-500" />
+            <div className="rounded-xl border p-3.5 space-y-2" style={subCardStyle}>
+              <div className="flex items-center justify-between text-xs">
+                <span className="flex items-center gap-1.5 font-medium" style={{ color: "var(--text-primary)" }}>
+                  <Layers className="w-3.5 h-3.5" style={{ color: accentAmber }} />
                   Active Cache Namespaces in Memory
                 </span>
-                <span className="text-[11px] text-neutral-500">
-                  Estimated Memory Overhead: ~{(((metrics?.l1Cache?.estimatedSizeBytes || 0) / 1024)).toFixed(1)} KB
+                <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  Estimated Size: ~{((metrics?.l1Cache?.estimatedSizeBytes || 0) / 1024).toFixed(1)} KB
                 </span>
               </div>
               <div className="flex flex-wrap gap-2 pt-1">
                 {Object.entries(currentNamespaceCounts).map(([prefix, count]) => (
                   <div
                     key={prefix}
-                    className="flex items-center gap-1.5 bg-neutral-900/90 border border-neutral-800 px-2.5 py-1 rounded-lg text-xs"
+                    className="flex items-center gap-1.5 border px-2.5 py-1 rounded-lg text-xs"
+                    style={{ backgroundColor: "var(--bg-card)", borderColor: "var(--border-primary)" }}
                   >
-                    <span className="font-mono text-neutral-300 font-medium">{prefix}_</span>
-                    <span className="bg-amber-500/15 text-amber-400 text-[10px] px-1.5 py-0.2 rounded font-mono font-bold">
+                    <span className="font-mono font-medium" style={{ color: "var(--text-primary)" }}>
+                      {prefix}_
+                    </span>
+                    <span
+                      className="text-[10px] px-1.5 py-0.5 rounded font-mono font-bold"
+                      style={{ backgroundColor: accentAmberBg, color: accentAmber }}
+                    >
                       {count}
                     </span>
                     <button
-                      onClick={() => setConfirmModal({
-                        isOpen: true,
-                        title: `Purge '${prefix}_' Cache?`,
-                        description: "Are you sure you want to delete this item? This action cannot be undone.",
-                        action: () => clearMutation.mutate({ target: "l1", pattern: `${prefix}_` })
-                      })}
+                      type="button"
+                      onClick={() =>
+                        setConfirmModal({
+                          isOpen: true,
+                          title: `Purge '${prefix}_' Cache?`,
+                          description: "Are you sure you want to delete these cached entries? Active database records are unaffected.",
+                          action: () => clearMutation.mutate({ target: "l1", pattern: `${prefix}_` }),
+                        })
+                      }
                       disabled={clearMutation.isPending}
-                      className="ml-1 text-neutral-500 hover:text-red-400 transition-colors"
+                      className="ml-1 opacity-70 hover:opacity-100 transition-opacity"
+                      style={{ color: accentDanger }}
                       title={`Purge all '${prefix}_' entries`}
                     >
                       <Trash2 className="w-3 h-3" />
@@ -486,66 +602,96 @@ export default function SystemOptimizationDashboard() {
           {/* Main Controls Grid */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {/* Panel A: Cache Cleanup Operations */}
-            <div className="bg-neutral-800/30 border border-neutral-800 rounded-xl p-4 space-y-4">
+            <div className="rounded-xl border p-4 space-y-4" style={subCardStyle}>
               <div>
-                <h4 className="text-sm font-semibold text-white flex items-center gap-2">
-                  <Zap className="w-4 h-4 text-amber-500" />
-                  Cache Cleanup & Maintenance Operations
+                <h4 className="text-sm font-semibold flex items-center gap-2" style={{ color: "var(--text-primary)" }}>
+                  <Zap className="w-4 h-4" style={{ color: accentAmber }} />
+                  Cache Cleanup &amp; Maintenance (Mutating Operations)
                 </h4>
-                <p className="text-xs text-neutral-400 mt-0.5">
-                  Prune expired entries without touching active cache, or clear specific cache namespaces.
+                <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+                  Prune expired entries without touching live cache, or flush specific cache tiers.
                 </p>
               </div>
 
               <div className="flex flex-wrap gap-2">
                 <button
+                  type="button"
                   onClick={() => pruneMutation.mutate()}
                   disabled={pruneMutation.isPending}
-                  className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded-xl text-xs font-semibold transition-all disabled:opacity-50"
+                  className="flex items-center gap-1.5 px-3.5 py-2 border rounded-xl text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-50"
+                  style={{
+                    backgroundColor: accentEmeraldBg,
+                    borderColor: accentEmeraldBorder,
+                    color: accentEmerald,
+                  }}
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${pruneMutation.isPending ? "animate-spin" : ""}`} />
-                  {pruneMutation.isPending ? "Pruning..." : "Prune Expired Entries (L1 & L2)"}
+                  {pruneMutation.isPending ? "Pruning..." : "Prune Expired (L1 & L2)"}
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => gcMutation.mutate()}
                   disabled={gcMutation.isPending}
-                  className="flex items-center gap-1.5 px-3.5 py-2 bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 rounded-xl text-xs font-semibold transition-all disabled:opacity-50"
+                  className="flex items-center gap-1.5 px-3.5 py-2 border rounded-xl text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-50"
+                  style={{
+                    backgroundColor: accentAmberBg,
+                    borderColor: accentAmberBorder,
+                    color: accentAmber,
+                  }}
                 >
                   <Sparkles className="w-3.5 h-3.5" />
                   Compact Memory
                 </button>
 
                 <button
-                  onClick={() => setConfirmModal({
-                    isOpen: true,
-                    title: "Clear L1 In-Memory Cache?",
-                    description: "This will flush in-memory cached query results. Future requests will automatically rebuild fresh cache entries from Supabase with zero downtime.",
-                    action: () => clearMutation.mutate({ target: "l1" })
-                  })}
-                  className="flex items-center gap-1.5 px-3 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 border border-neutral-700 rounded-xl text-xs font-semibold transition-all"
+                  type="button"
+                  onClick={() =>
+                    setConfirmModal({
+                      isOpen: true,
+                      title: "Clear L1 In-Memory Cache?",
+                      description:
+                        "This flushes cached query responses in Node memory. Subsequent requests automatically rebuild fresh cache from Supabase.",
+                      action: () => clearMutation.mutate({ target: "l1" }),
+                    })
+                  }
+                  className="flex items-center gap-1.5 px-3 py-2 border rounded-xl text-xs font-semibold transition-colors"
+                  style={{
+                    backgroundColor: "var(--bg-card)",
+                    borderColor: "var(--border-secondary)",
+                    color: "var(--text-primary)",
+                  }}
                 >
-                  <Trash2 className="w-3.5 h-3.5 text-amber-400" />
+                  <Trash2 className="w-3.5 h-3.5" style={{ color: accentAmber }} />
                   Clear In-Memory Cache
                 </button>
 
                 <button
-                  onClick={() => setConfirmModal({
-                    isOpen: true,
-                    title: "Clear L2 Disk Fallback Cache?",
-                    description: "This will remove stored .json fallback snapshots from backend/.cache. Active in-memory cache and database records will remain completely intact.",
-                    action: () => clearMutation.mutate({ target: "disk" })
-                  })}
-                  className="flex items-center gap-1.5 px-3 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 border border-neutral-700 rounded-xl text-xs font-semibold transition-all"
+                  type="button"
+                  onClick={() =>
+                    setConfirmModal({
+                      isOpen: true,
+                      title: "Clear L2 Disk Fallback Cache?",
+                      description:
+                        "This removes .json fallback snapshots in backend/.cache. Live memory cache and PostgreSQL tables remain untouched.",
+                      action: () => clearMutation.mutate({ target: "disk" }),
+                    })
+                  }
+                  className="flex items-center gap-1.5 px-3 py-2 border rounded-xl text-xs font-semibold transition-colors"
+                  style={{
+                    backgroundColor: "var(--bg-card)",
+                    borderColor: "var(--border-secondary)",
+                    color: "var(--text-primary)",
+                  }}
                 >
-                  <HardDrive className="w-3.5 h-3.5 text-blue-400" />
+                  <HardDrive className="w-3.5 h-3.5" style={{ color: accentSky }} />
                   Clear Disk Cache
                 </button>
               </div>
 
               {/* Targeted Namespace Invalidation */}
-              <div className="pt-2 border-t border-neutral-800/80 space-y-2">
-                <label className="block text-[11px] font-medium text-neutral-400">
+              <div className="pt-3 border-t space-y-2" style={{ borderColor: "var(--border-primary)" }}>
+                <label className="block text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
                   Targeted Namespace Invalidation (e.g. schedules_, batches_, stats_)
                 </label>
                 <div className="flex gap-2">
@@ -554,27 +700,40 @@ export default function SystemOptimizationDashboard() {
                     placeholder="Enter prefix: batches_, stats_..."
                     value={patternInput}
                     onChange={(e) => setPatternInput(e.target.value)}
-                    className="flex-1 bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-1.5 text-xs text-white placeholder-neutral-500 outline-none focus:border-amber-500 font-mono"
+                    className="flex-1 border rounded-xl px-3 py-1.5 text-xs outline-none font-mono"
+                    style={inputStyle}
                   />
                   <button
+                    type="button"
                     onClick={() => {
                       if (!patternInput.trim()) return;
                       clearMutation.mutate({ target: "l1", pattern: patternInput.trim() });
                       setPatternInput("");
                     }}
                     disabled={!patternInput.trim() || clearMutation.isPending}
-                    className="px-3.5 py-1.5 bg-neutral-800 hover:bg-neutral-700 text-amber-400 border border-neutral-700 rounded-xl text-xs font-medium disabled:opacity-50"
+                    className="px-3.5 py-1.5 border rounded-xl text-xs font-medium disabled:opacity-50"
+                    style={{
+                      backgroundColor: "var(--bg-card)",
+                      borderColor: "var(--border-secondary)",
+                      color: accentAmber,
+                    }}
                   >
                     Invalidate Prefix
                   </button>
                 </div>
 
                 <div className="flex flex-wrap gap-1.5 pt-0.5">
-                  {["batches_", "schedules_", "teachers_", "students_", "demo_sessions_", "payments_", "stats_"].map(p => (
+                  {["batches_", "schedules_", "teachers_", "students_", "demo_sessions_", "payments_", "stats_"].map((p) => (
                     <button
                       key={p}
+                      type="button"
                       onClick={() => clearMutation.mutate({ target: "l1", pattern: p })}
-                      className="text-[10px] bg-neutral-900 hover:bg-neutral-800 text-neutral-400 hover:text-amber-400 border border-neutral-800 rounded px-2 py-0.5 font-mono transition-colors"
+                      className="text-[10px] border rounded px-2 py-0.5 font-mono transition-opacity hover:opacity-80"
+                      style={{
+                        backgroundColor: "var(--bg-card)",
+                        borderColor: "var(--border-primary)",
+                        color: "var(--text-secondary)",
+                      }}
                     >
                       {p}*
                     </button>
@@ -583,52 +742,41 @@ export default function SystemOptimizationDashboard() {
               </div>
             </div>
 
-            {/* Panel B: Memory Optimization Settings & Policies */}
-            <div className="bg-neutral-800/30 border border-neutral-800 rounded-xl p-4 space-y-4">
-              <div className="flex items-center justify-between">
+            {/* Panel B: Settings */}
+            <div className="rounded-xl border p-4 space-y-4" style={subCardStyle}>
+              <div className="flex items-center justify-between gap-2">
                 <div>
-                  <h4 className="text-sm font-semibold text-white flex items-center gap-2">
-                    <Sliders className="w-4 h-4 text-amber-500" />
-                    Memory Limits & Cleanup Schedules
+                  <h4 className="text-sm font-semibold flex items-center gap-2" style={{ color: "var(--text-primary)" }}>
+                    <Sliders className="w-4 h-4" style={{ color: accentAmber }} />
+                    Memory Limits &amp; Cleanup Schedules
                   </h4>
-                  <p className="text-xs text-neutral-400 mt-0.5">
-                    Configure memory thresholds, automatic background eviction, and disk retention.
+                  <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+                    Configure eviction thresholds, periodic sweeps, and disk retention.
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    configMutation.mutate({ resetToDefaults: true });
-                  }}
+                  onClick={() => configMutation.mutate({ resetToDefaults: true })}
                   disabled={configMutation.isPending}
-                  className="flex items-center gap-1 text-[11px] text-neutral-400 hover:text-amber-400 transition-colors"
-                  title="Reset all settings to verified safe defaults"
+                  className="flex items-center gap-1 text-[11px] hover:opacity-80 transition-opacity shrink-0"
+                  style={{ color: accentAmber }}
+                  title="Reset settings to safe defaults"
                 >
                   <RotateCcw className="w-3 h-3" />
                   Reset Defaults
                 </button>
               </div>
 
-              <AnimatePresence>
-                {configSuccessMsg && (
-                  <motion.div
-                    initial={{ opacity: 0, y: -5 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -5 }}
-                    className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs px-3 py-2 rounded-xl flex items-center gap-2"
-                  >
-                    <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span>{configSuccessMsg}</span>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-
               <div className="space-y-3.5">
-                {/* 1. LRU Capacity */}
+                {/* LRU Capacity */}
                 <div>
                   <div className="flex justify-between items-center text-xs mb-1">
-                    <label className="text-neutral-300 font-medium">LRU Cache Capacity (Max Keys)</label>
-                    <span className="font-mono text-amber-400 text-xs">{configForm.capacity} entries</span>
+                    <label className="font-medium" style={{ color: "var(--text-secondary)" }}>
+                      LRU Cache Capacity (Max Keys)
+                    </label>
+                    <span className="font-mono text-xs" style={{ color: accentAmber }}>
+                      {configForm.capacity} entries
+                    </span>
                   </div>
                   <div className="flex gap-2">
                     <input
@@ -642,16 +790,16 @@ export default function SystemOptimizationDashboard() {
                         setConfigForm({ ...configForm, capacity: val });
                         setIsConfigDirty(true);
                       }}
-                      className="w-28 bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-1.5 text-xs text-white outline-none focus:border-amber-500 font-mono"
+                      className="w-28 border rounded-xl px-3 py-1.5 text-xs outline-none font-mono"
+                      style={inputStyle}
                     />
-                    {/* Preset buttons */}
                     <div className="flex flex-wrap gap-1 items-center flex-1">
                       {[
                         { label: "100", val: 100 },
                         { label: "250 (Safe)", val: 250 },
                         { label: "500", val: 500 },
                         { label: "1000", val: 1000 },
-                      ].map(p => (
+                      ].map((p) => (
                         <button
                           key={p.val}
                           type="button"
@@ -659,11 +807,21 @@ export default function SystemOptimizationDashboard() {
                             setConfigForm({ ...configForm, capacity: p.val });
                             setIsConfigDirty(true);
                           }}
-                          className={`text-[11px] px-2 py-1 rounded-lg border transition-all ${
+                          className="text-[11px] px-2 py-1 rounded-lg border transition-all"
+                          style={
                             configForm.capacity === p.val
-                              ? "bg-amber-500/20 border-amber-500/40 text-amber-300 font-semibold"
-                              : "bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white"
-                          }`}
+                              ? {
+                                  backgroundColor: accentAmberBg,
+                                  borderColor: accentAmberBorder,
+                                  color: accentAmber,
+                                  fontWeight: 600,
+                                }
+                              : {
+                                  backgroundColor: "var(--bg-card)",
+                                  borderColor: "var(--border-primary)",
+                                  color: "var(--text-secondary)",
+                                }
+                          }
                         >
                           {p.label}
                         </button>
@@ -672,10 +830,10 @@ export default function SystemOptimizationDashboard() {
                   </div>
                 </div>
 
-                {/* 2. Automatic Cleanup Schedule */}
+                {/* Schedules & Thresholds */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-medium text-neutral-300 mb-1">
+                    <label className="block text-xs font-medium mb-1" style={{ color: "var(--text-secondary)" }}>
                       Auto-Cleanup Schedule
                     </label>
                     <select
@@ -684,7 +842,8 @@ export default function SystemOptimizationDashboard() {
                         setConfigForm({ ...configForm, cleanupIntervalSeconds: Number(e.target.value) });
                         setIsConfigDirty(true);
                       }}
-                      className="w-full bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-1.5 text-xs text-white outline-none focus:border-amber-500"
+                      className="w-full border rounded-xl px-3 py-1.5 text-xs outline-none"
+                      style={inputStyle}
                     >
                       <option value={30}>Every 30 seconds</option>
                       <option value={60}>Every 60 seconds (Safe Default)</option>
@@ -695,7 +854,7 @@ export default function SystemOptimizationDashboard() {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-neutral-300 mb-1">
+                    <label className="block text-xs font-medium mb-1" style={{ color: "var(--text-secondary)" }}>
                       Memory Pressure Limit
                     </label>
                     <select
@@ -704,7 +863,8 @@ export default function SystemOptimizationDashboard() {
                         setConfigForm({ ...configForm, maxMemoryThresholdMb: Number(e.target.value) });
                         setIsConfigDirty(true);
                       }}
-                      className="w-full bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-1.5 text-xs text-white outline-none focus:border-amber-500"
+                      className="w-full border rounded-xl px-3 py-1.5 text-xs outline-none"
+                      style={inputStyle}
                     >
                       <option value={256}>256 MB (Low RAM)</option>
                       <option value={384}>384 MB (Safe Default)</option>
@@ -714,10 +874,9 @@ export default function SystemOptimizationDashboard() {
                   </div>
                 </div>
 
-                {/* 3. Disk Retention & Pressure Eviction Toggle */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-medium text-neutral-300 mb-1">
+                    <label className="block text-xs font-medium mb-1" style={{ color: "var(--text-secondary)" }}>
                       Disk Cache Retention
                     </label>
                     <select
@@ -726,7 +885,8 @@ export default function SystemOptimizationDashboard() {
                         setConfigForm({ ...configForm, diskCacheMaxAgeHours: Number(e.target.value) });
                         setIsConfigDirty(true);
                       }}
-                      className="w-full bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-1.5 text-xs text-white outline-none focus:border-amber-500"
+                      className="w-full border rounded-xl px-3 py-1.5 text-xs outline-none"
+                      style={inputStyle}
                     >
                       <option value={6}>6 Hours</option>
                       <option value={12}>12 Hours</option>
@@ -745,21 +905,18 @@ export default function SystemOptimizationDashboard() {
                         setConfigForm({ ...configForm, enableMemoryPressureEviction: e.target.checked });
                         setIsConfigDirty(true);
                       }}
-                      className="w-4 h-4 rounded border-neutral-700 bg-neutral-900 text-amber-500 focus:ring-amber-500/20"
+                      className="w-4 h-4 rounded accent-amber-500"
                     />
-                    <label htmlFor="pressureEviction" className="text-xs text-neutral-300 cursor-pointer">
-                      Auto-evict LRU when memory exceeds threshold
+                    <label htmlFor="pressureEviction" className="text-xs cursor-pointer" style={{ color: "var(--text-secondary)" }}>
+                      Auto-evict LRU on memory threshold
                     </label>
                   </div>
                 </div>
 
-                {/* Save button */}
                 <div className="flex justify-end pt-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      configMutation.mutate(configForm);
-                    }}
+                    onClick={() => configMutation.mutate(configForm)}
                     disabled={configMutation.isPending}
                     className="flex items-center gap-1.5 px-4 py-2 brand-gradient text-black rounded-xl text-xs font-semibold hover:opacity-90 disabled:opacity-50 transition-opacity"
                   >
@@ -770,86 +927,85 @@ export default function SystemOptimizationDashboard() {
             </div>
           </div>
 
-          {/* Safe Defaults Guarantee Notice */}
-          <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 flex items-start gap-2.5 text-xs text-amber-300">
+          <div
+            className="border rounded-xl p-3 flex items-start gap-2.5 text-xs"
+            style={{ backgroundColor: accentAmberBg, borderColor: accentAmberBorder, color: accentAmber }}
+          >
             <Info className="w-4 h-4 shrink-0 mt-0.5" />
             <div>
               <span className="font-semibold">Safe Defaults Guard: </span>
-              Essential application caching is preserved to ensure low latency and high responsiveness. Cache cleanups only evict expired or cold LRU data; active database entities and operational records are never deleted.
+              Cache maintenance affects only temporary in-memory and disk cache snapshots. Student, batch, teacher, payment, and schedule records in Supabase are never altered.
             </div>
           </div>
         </div>
       )}
 
-      {/* TAB CONTENT: 2. CODE AUDIT */}
+      {/* TAB 2: CODE AUDIT */}
       {activeTab === "code" && (
         <div className="space-y-4">
-          <div className="bg-neutral-800/30 border border-neutral-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3" style={subCardStyle}>
             <div>
-              <h4 className="text-sm font-semibold text-white flex items-center gap-2 mb-1">
-                <FileCode2 className="w-4 h-4 text-amber-500" />
-                Codebase Dead Code &amp; Memory Retention Audit
+              <h4 className="text-sm font-semibold flex items-center gap-2 mb-1" style={{ color: "var(--text-primary)" }}>
+                <FileCode2 className="w-4 h-4" style={{ color: accentAmber }} />
+                Architecture &amp; Dead Code Audit (Read-Only Scan)
               </h4>
-              <p className="text-xs text-neutral-400">
-                Audit results for unused exports, dynamic imports, timer cleanups, Socket.IO connections, and React memory footprint.
+              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                Verifies clean controller-service-util separation and checks workspace files for legacy stubs or unused exports.
               </p>
             </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  refetchAudit();
-                  addLog("Code Audit Executed", "Scanned codebase for unused functions, exports, and dead code candidates.", "info");
-                }}
-                disabled={isAuditing}
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 rounded-xl text-xs font-semibold border border-amber-500/30 transition-all shrink-0 disabled:opacity-50"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isAuditing ? "animate-spin" : ""}`} />
-                {isAuditing ? "Scanning Code..." : "Run Live Code Audit"}
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => refetchAudit()}
+              disabled={isAuditing}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-opacity hover:opacity-90 shrink-0 disabled:opacity-50"
+              style={{ backgroundColor: accentAmberBg, borderColor: accentAmberBorder, color: accentAmber }}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isAuditing ? "animate-spin" : ""}`} />
+              {isAuditing ? "Scanning Code..." : "Run Live Code Audit"}
+            </button>
           </div>
 
-          <div className="overflow-x-auto border border-neutral-800 rounded-xl">
+          <div className="overflow-x-auto border rounded-xl" style={{ borderColor: "var(--border-primary)" }}>
             <table className="w-full text-left text-xs">
-              <thead className="bg-neutral-800/60 text-neutral-400 border-b border-neutral-800">
-                <tr>
-                  <th className="py-2.5 px-3 font-semibold">Target File / Module</th>
-                  <th className="py-2.5 px-3 font-semibold">Function / Export</th>
-                  <th className="py-2.5 px-3 font-semibold">Audit Classification</th>
+              <thead style={{ backgroundColor: "var(--bg-card-sub)", color: "var(--text-secondary)" }}>
+                <tr className="border-b" style={{ borderColor: "var(--border-primary)" }}>
+                  <th className="py-2.5 px-3 font-semibold">Module / File</th>
+                  <th className="py-2.5 px-3 font-semibold">Finding / Layer</th>
+                  <th className="py-2.5 px-3 font-semibold">Classification</th>
                   <th className="py-2.5 px-3 font-semibold">Details</th>
                   <th className="py-2.5 px-3 font-semibold text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-neutral-800/60 text-neutral-300">
+              <tbody className="divide-y" style={{ borderColor: "var(--border-primary)", color: "var(--text-primary)" }}>
                 {(auditData?.codeAudit || []).length === 0 && (
                   <tr>
-                    <td colSpan={5} className="py-6 px-3 text-center text-neutral-500">
-                      {isAuditing ? "Scanning codebase..." : "Run Live Code Audit to inspect repository symbols."}
+                    <td colSpan={5} className="py-6 px-3 text-center" style={{ color: "var(--text-muted)" }}>
+                      {isAuditing ? "Scanning codebase..." : "Click Run Live Code Audit to inspect repository symbols."}
                     </td>
                   </tr>
                 )}
                 {(auditData?.codeAudit || []).map((item: any, idx: number) => {
-                  const isSafe = item.safeToRemove;
-                  const isCandidate = item.status?.includes("Candidate") || item.status?.includes("Confirmed unused");
+                  const isSafe = Boolean(item.safeToRemove);
+                  const isCandidate = String(item.status || "").toLowerCase().includes("candidate");
                   return (
-                    <tr key={item.id || idx} className="hover:bg-neutral-800/30 transition-colors">
-                      <td className="py-2.5 px-3 font-mono text-[11px] text-amber-400 font-medium">
-                        {item.file || item.target || "—"}
+                    <tr key={item.id || idx} style={{ borderColor: "var(--border-primary)" }}>
+                      <td className="py-2.5 px-3 font-mono text-[11px] font-medium" style={{ color: accentAmber }}>
+                        {item.file || "—"}
                       </td>
-                      <td className="py-2.5 px-3 font-semibold text-white">
-                        {item.name || item.exportName || "—"}
-                      </td>
+                      <td className="py-2.5 px-3 font-semibold">{item.name || "—"}</td>
                       <td className="py-2.5 px-3">
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
-                          isCandidate
-                            ? "bg-amber-500/15 text-amber-300 border border-amber-500/30"
-                            : "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20"
-                        }`}>
+                        <span
+                          className="px-2 py-0.5 rounded text-[10px] font-semibold border"
+                          style={
+                            isCandidate
+                              ? { backgroundColor: accentAmberBg, borderColor: accentAmberBorder, color: accentAmber }
+                              : { backgroundColor: accentEmeraldBg, borderColor: accentEmeraldBorder, color: accentEmerald }
+                          }
+                        >
                           {item.status || "Audited"}
                         </span>
                       </td>
-                      <td className="py-2.5 px-3 text-neutral-400 text-[11px] max-w-xs">
+                      <td className="py-2.5 px-3 text-[11px] max-w-xs" style={{ color: "var(--text-secondary)" }}>
                         {item.details || "—"}
                       </td>
                       <td className="py-2.5 px-3 text-right">
@@ -857,45 +1013,36 @@ export default function SystemOptimizationDashboard() {
                           {item.preview && (
                             <button
                               type="button"
-                              onClick={() => setPreviewModal({
-                                isOpen: true,
-                                title: `Preview: ${item.name}`,
-                                subtitle: item.file,
-                                snippet: item.preview,
-                                details: item.details,
-                                actionLabel: isSafe ? "Proceed to Delete" : undefined,
-                                onExecute: isSafe ? () => {
-                                  setPreviewModal(null);
-                                  setConfirmModal({
-                                    isOpen: true,
-                                    title: `Delete ${item.name}?`,
-                                    description: "Are you sure you want to delete this item? This action cannot be undone.",
-                                    action: () => executeCleanupMutation.mutate({ action: "clean_code_stubs", targetId: item.id })
-                                  });
-                                } : undefined
-                              })}
-                              className="px-2 py-1 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white rounded-lg text-[11px] flex items-center gap-1 transition-colors"
-                              title="Preview code snippet"
+                              onClick={() =>
+                                setPreviewModal({
+                                  isOpen: true,
+                                  title: `Preview: ${item.name}`,
+                                  subtitle: item.file,
+                                  snippet: item.preview,
+                                  details: item.details,
+                                  actionLabel: isSafe ? "Proceed to Review" : undefined,
+                                  onExecute: isSafe
+                                    ? () => {
+                                        setPreviewModal(null);
+                                        setConfirmModal({
+                                          isOpen: true,
+                                          title: `Review ${item.name}?`,
+                                          description: "Record approval action for repository review.",
+                                          action: () => executeCleanupMutation.mutate({ action: "clean_code_stubs", targetId: item.id }),
+                                        });
+                                      }
+                                    : undefined,
+                                })
+                              }
+                              className="px-2 py-1 border rounded-lg text-[11px] flex items-center gap-1"
+                              style={{
+                                backgroundColor: "var(--bg-card-sub)",
+                                borderColor: "var(--border-secondary)",
+                                color: "var(--text-primary)",
+                              }}
                             >
-                              <Eye className="w-3 h-3 text-amber-400" />
+                              <Eye className="w-3 h-3" style={{ color: accentAmber }} />
                               Preview
-                            </button>
-                          )}
-                          {isSafe && (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmModal({
-                                isOpen: true,
-                                title: `Delete ${item.name}?`,
-                                description: "Are you sure you want to delete this item? This action cannot be undone.",
-                                action: () => executeCleanupMutation.mutate({ action: "clean_code_stubs", targetId: item.id })
-                              })}
-                              disabled={executeCleanupMutation.isPending}
-                              className="px-2 py-1 bg-red-500/10 hover:bg-red-500/20 text-red-400 rounded-lg text-[11px] flex items-center gap-1 border border-red-500/20 transition-colors disabled:opacity-50"
-                              title="Delete this confirmed unused code"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                              Delete
                             </button>
                           )}
                         </div>
@@ -909,122 +1056,101 @@ export default function SystemOptimizationDashboard() {
         </div>
       )}
 
-      {/* TAB CONTENT: 3. DEPENDENCY AUDIT */}
+      {/* TAB 3: DEPENDENCY AUDIT */}
       {activeTab === "dependencies" && (
         <div className="space-y-4">
-          <div className="bg-neutral-800/30 border border-neutral-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3" style={subCardStyle}>
             <div>
-              <h4 className="text-sm font-semibold text-white flex items-center gap-2 mb-1">
-                <PackageCheck className="w-4 h-4 text-amber-500" />
-                Package &amp; Dependency Audit Report
+              <h4 className="text-sm font-semibold flex items-center gap-2 mb-1" style={{ color: "var(--text-primary)" }}>
+                <PackageCheck className="w-4 h-4" style={{ color: accentAmber }} />
+                Package &amp; Dependency Audit (Read-Only Scan)
               </h4>
-              <p className="text-xs text-neutral-400">
-                Audit of root, backend, and frontend packages against application import trees.
+              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                Checks root, backend, and frontend manifests dynamically against source import graphs.
               </p>
             </div>
             <button
               type="button"
-              onClick={() => {
-                refetchAudit();
-                addLog("Dependency Audit Executed", "Audited npm dependencies across root, frontend, and backend.", "info");
-              }}
+              onClick={() => refetchAudit()}
               disabled={isAuditing}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 rounded-xl text-xs font-semibold border border-amber-500/30 transition-all shrink-0 disabled:opacity-50"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-opacity hover:opacity-90 shrink-0 disabled:opacity-50"
+              style={{ backgroundColor: accentAmberBg, borderColor: accentAmberBorder, color: accentAmber }}
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isAuditing ? "animate-spin" : ""}`} />
               {isAuditing ? "Auditing Packages..." : "Run Package Audit"}
             </button>
           </div>
 
-          <div className="overflow-x-auto border border-neutral-800 rounded-xl">
+          <div className="overflow-x-auto border rounded-xl" style={{ borderColor: "var(--border-primary)" }}>
             <table className="w-full text-left text-xs">
-              <thead className="bg-neutral-800/60 text-neutral-400 border-b border-neutral-800">
-                <tr>
-                  <th className="py-2.5 px-3 font-semibold">Package Name</th>
-                  <th className="py-2.5 px-3 font-semibold">Location</th>
+              <thead style={{ backgroundColor: "var(--bg-card-sub)", color: "var(--text-secondary)" }}>
+                <tr className="border-b" style={{ borderColor: "var(--border-primary)" }}>
+                  <th className="py-2.5 px-3 font-semibold">Package</th>
+                  <th className="py-2.5 px-3 font-semibold">Manifest</th>
                   <th className="py-2.5 px-3 font-semibold">Classification</th>
-                  <th className="py-2.5 px-3 font-semibold">Usage &amp; Recommendation</th>
+                  <th className="py-2.5 px-3 font-semibold">Notes</th>
                   <th className="py-2.5 px-3 font-semibold text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-neutral-800/60 text-neutral-300">
+              <tbody className="divide-y" style={{ borderColor: "var(--border-primary)", color: "var(--text-primary)" }}>
                 {(auditData?.dependencyAudit || []).length === 0 && (
                   <tr>
-                    <td colSpan={5} className="py-6 px-3 text-center text-neutral-500">
-                      {isAuditing ? "Scanning workspace packages..." : "Run Package Audit to inspect workspace dependencies."}
+                    <td colSpan={5} className="py-6 px-3 text-center" style={{ color: "var(--text-muted)" }}>
+                      {isAuditing ? "Scanning workspace packages..." : "Run Package Audit to inspect dependencies."}
                     </td>
                   </tr>
                 )}
                 {(auditData?.dependencyAudit || []).map((item: any, idx: number) => {
-                  const isSafe = item.safeToRemove;
-                  const isUnused = item.classification?.includes("Confirmed unused") || item.classification?.includes("Unused Candidate");
+                  const isUnused =
+                    String(item.classification || "").toLowerCase().includes("unused") ||
+                    String(item.classification || "").toLowerCase().includes("candidate");
                   return (
-                    <tr key={item.id || idx} className="hover:bg-neutral-800/30 transition-colors">
-                      <td className="py-2.5 px-3 font-mono font-semibold text-amber-400">
+                    <tr key={item.id || idx} style={{ borderColor: "var(--border-primary)" }}>
+                      <td className="py-2.5 px-3 font-mono font-semibold" style={{ color: accentAmber }}>
                         {item.package}
                       </td>
-                      <td className="py-2.5 px-3 font-mono text-[11px] text-neutral-400">
+                      <td className="py-2.5 px-3 font-mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
                         {item.location}
                       </td>
                       <td className="py-2.5 px-3">
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
-                          isUnused
-                            ? "bg-amber-500/15 text-amber-300 border border-amber-500/30"
-                            : "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20"
-                        }`}>
+                        <span
+                          className="px-2 py-0.5 rounded text-[10px] font-semibold border"
+                          style={
+                            isUnused
+                              ? { backgroundColor: accentAmberBg, borderColor: accentAmberBorder, color: accentAmber }
+                              : { backgroundColor: accentEmeraldBg, borderColor: accentEmeraldBorder, color: accentEmerald }
+                          }
+                        >
                           {item.classification}
                         </span>
                       </td>
-                      <td className="py-2.5 px-3 text-neutral-400 text-[11px] max-w-sm">
+                      <td className="py-2.5 px-3 text-[11px] max-w-sm" style={{ color: "var(--text-secondary)" }}>
                         {item.details}
                       </td>
                       <td className="py-2.5 px-3 text-right">
-                        <div className="flex items-center justify-end gap-1.5">
-                          {item.preview && (
-                            <button
-                              type="button"
-                              onClick={() => setPreviewModal({
+                        {item.preview && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewModal({
                                 isOpen: true,
-                                title: `Package Removal Preview: ${item.package}`,
+                                title: `Package Review: ${item.package}`,
                                 subtitle: `Location: ${item.location}`,
                                 snippet: item.preview,
-                                details: `${item.details}\nExecuting this will cleanly remove the dependency from package.json and update package-lock.json.`,
-                                actionLabel: isSafe ? "Proceed to Delete" : undefined,
-                                onExecute: isSafe ? () => {
-                                  setPreviewModal(null);
-                                  setConfirmModal({
-                                    isOpen: true,
-                                    title: `Delete Package ${item.package}?`,
-                                    description: "Are you sure you want to delete this item? This action cannot be undone.",
-                                    action: () => executeCleanupMutation.mutate({ action: "uninstall_package", targetId: item.id })
-                                  });
-                                } : undefined
-                              })}
-                              className="px-2 py-1 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white rounded-lg text-[11px] flex items-center gap-1 transition-colors"
-                              title="Preview uninstall command"
-                            >
-                              <Eye className="w-3 h-3 text-amber-400" />
-                              Preview
-                            </button>
-                          )}
-                          {isSafe && (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmModal({
-                                isOpen: true,
-                                title: `Delete Package ${item.package}?`,
-                                description: "Are you sure you want to delete this item? This action cannot be undone.",
-                                action: () => executeCleanupMutation.mutate({ action: "uninstall_package", targetId: item.id })
-                              })}
-                              disabled={executeCleanupMutation.isPending}
-                              className="px-2 py-1 bg-red-500/10 hover:bg-red-500/20 text-red-400 rounded-lg text-[11px] flex items-center gap-1 border border-red-500/20 transition-colors disabled:opacity-50"
-                              title="Delete package from dependencies"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                              Delete
-                            </button>
-                          )}
-                        </div>
+                                details: `${item.details}\nUninstall candidates require explicit confirmation in terminal.`,
+                              })
+                            }
+                            className="px-2 py-1 border rounded-lg text-[11px] inline-flex items-center gap-1"
+                            style={{
+                              backgroundColor: "var(--bg-card-sub)",
+                              borderColor: "var(--border-secondary)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            <Eye className="w-3 h-3" style={{ color: accentAmber }} />
+                            Preview
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );
@@ -1032,53 +1158,51 @@ export default function SystemOptimizationDashboard() {
               </tbody>
             </table>
           </div>
-
-          <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 flex items-start gap-2.5 text-xs text-amber-300">
-            <Info className="w-4 h-4 shrink-0 mt-0.5" />
-            <div>
-              <span className="font-semibold">Safety Commitment: </span>
-              In accordance with project rules, candidate packages are cataloged for review and will never be deleted without explicit confirmation.
-            </div>
-          </div>
         </div>
       )}
 
-      {/* TAB CONTENT: 4. SQL & DB AUDIT */}
+      {/* TAB 4: SQL & DB AUDIT */}
       {activeTab === "sql" && (
         <div className="space-y-4">
-          <div className="bg-neutral-800/30 border border-neutral-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3" style={subCardStyle}>
             <div>
-              <h4 className="text-sm font-semibold text-white flex items-center gap-2 mb-1">
-                <Database className="w-4 h-4 text-amber-500" />
-                PostgreSQL &amp; Supabase Database Audit
+              <h4 className="text-sm font-semibold flex items-center gap-2 mb-1" style={{ color: "var(--text-primary)" }}>
+                <Database className="w-4 h-4" style={{ color: accentAmber }} />
+                PostgreSQL &amp; Supabase Schema Audit (Read-Only)
               </h4>
-              <p className="text-xs text-neutral-400">
-                Audit of tables, indexes, extensions, and stored functions in Supabase PostgreSQL schema.
+              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                Verifies active schema tables, B-Tree indexes, and PL/pgSQL functions/triggers without reading credentials.
               </p>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setPreviewModal({
-                  isOpen: true,
-                  title: "Supabase PostgreSQL Schema Verification",
-                  subtitle: "Read-Only Database Audit Script",
-                  snippet: `-- Verified 8 core tables + recycle_bin\n-- Verified 19 B-Tree covering indexes\n-- Verified 0 orphan triggers / stored procedures\n-- Zero destructive migrations required.\nSELECT tablename FROM pg_tables WHERE schemaname = 'public';`,
-                  details: "All existing tables, foreign keys, and indexes directly serve active application query patterns. No destructive SQL migration is required or recommended.",
-                })}
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 rounded-xl text-xs font-semibold border border-neutral-700 transition-all shrink-0"
+                onClick={() =>
+                  setPreviewModal({
+                    isOpen: true,
+                    title: "Supabase Schema Verification Query",
+                    subtitle: "Read-Only PostgreSQL Inspection",
+                    snippet: `-- Reference schema tables: ${auditData?.summary?.tablesTracked ?? "scanned on audit"}\n-- Active B-Tree indexes: ${auditData?.summary?.indexesActive ?? "scanned on audit"}\nSELECT tablename FROM pg_tables WHERE schemaname = 'public';`,
+                    details:
+                      "Read-only schema inspection query. No database objects are altered or dropped automatically.",
+                  })
+                }
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors shrink-0"
+                style={{
+                  backgroundColor: "var(--bg-card)",
+                  borderColor: "var(--border-secondary)",
+                  color: "var(--text-primary)",
+                }}
               >
-                <Code className="w-3.5 h-3.5 text-amber-400" />
-                Preview Schema Verification
+                <Code className="w-3.5 h-3.5" style={{ color: accentAmber }} />
+                Preview Verification SQL
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  refetchAudit();
-                  addLog("Database Audit Executed", "Verified PostgreSQL tables, 19 B-Tree indexes, and RPC clean architecture.", "info");
-                }}
+                onClick={() => refetchAudit()}
                 disabled={isAuditing}
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 rounded-xl text-xs font-semibold border border-amber-500/30 transition-all shrink-0 disabled:opacity-50"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-opacity hover:opacity-90 shrink-0 disabled:opacity-50"
+                style={{ backgroundColor: accentAmberBg, borderColor: accentAmberBorder, color: accentAmber }}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isAuditing ? "animate-spin" : ""}`} />
                 {isAuditing ? "Auditing DB..." : "Run Database Audit"}
@@ -1086,42 +1210,49 @@ export default function SystemOptimizationDashboard() {
             </div>
           </div>
 
-          <div className="overflow-x-auto border border-neutral-800 rounded-xl">
+          <div className="overflow-x-auto border rounded-xl" style={{ borderColor: "var(--border-primary)" }}>
             <table className="w-full text-left text-xs">
-              <thead className="bg-neutral-800/60 text-neutral-400 border-b border-neutral-800">
-                <tr>
+              <thead style={{ backgroundColor: "var(--bg-card-sub)", color: "var(--text-secondary)" }}>
+                <tr className="border-b" style={{ borderColor: "var(--border-primary)" }}>
                   <th className="py-2.5 px-3 font-semibold">Database Object</th>
-                  <th className="py-2.5 px-3 font-semibold">Object Type</th>
+                  <th className="py-2.5 px-3 font-semibold">Type</th>
                   <th className="py-2.5 px-3 font-semibold">Schema</th>
                   <th className="py-2.5 px-3 font-semibold">Classification</th>
-                  <th className="py-2.5 px-3 font-semibold">Purpose &amp; Dependencies</th>
+                  <th className="py-2.5 px-3 font-semibold">Details</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-neutral-800/60 text-neutral-300">
+              <tbody className="divide-y" style={{ borderColor: "var(--border-primary)", color: "var(--text-primary)" }}>
                 {(auditData?.sqlAudit || []).length === 0 && (
                   <tr>
-                    <td colSpan={5} className="py-6 px-3 text-center text-neutral-500">
-                      {isAuditing ? "Auditing SQL schema..." : "Run Database Audit to inspect Supabase PostgreSQL schema status."}
+                    <td colSpan={5} className="py-6 px-3 text-center" style={{ color: "var(--text-muted)" }}>
+                      {isAuditing ? "Auditing schema..." : "Run Database Audit to inspect Supabase schema parity."}
                     </td>
                   </tr>
                 )}
                 {(auditData?.sqlAudit || []).map((item: any, idx: number) => (
-                  <tr key={item.id || idx} className="hover:bg-neutral-800/30 transition-colors">
-                    <td className="py-2.5 px-3 font-mono text-emerald-400 font-semibold">
+                  <tr key={item.id || idx} style={{ borderColor: "var(--border-primary)" }}>
+                    <td className="py-2.5 px-3 font-mono font-semibold" style={{ color: accentEmerald }}>
                       {item.object}
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-[11px] text-neutral-400">
+                    <td className="py-2.5 px-3 font-mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
                       {item.type}
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-[11px] text-neutral-500">
+                    <td className="py-2.5 px-3 font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
                       {item.schema || "public"}
                     </td>
                     <td className="py-2.5 px-3">
-                      <span className="bg-emerald-500/10 text-emerald-400 px-2 py-0.5 rounded text-[10px] font-semibold border border-emerald-500/20">
+                      <span
+                        className="px-2 py-0.5 rounded text-[10px] font-semibold border"
+                        style={{
+                          backgroundColor: accentEmeraldBg,
+                          borderColor: accentEmeraldBorder,
+                          color: accentEmerald,
+                        }}
+                      >
                         {item.classification}
                       </span>
                     </td>
-                    <td className="py-2.5 px-3 text-neutral-400 text-[11px]">
+                    <td className="py-2.5 px-3 text-[11px]" style={{ color: "var(--text-secondary)" }}>
                       {item.details}
                     </td>
                   </tr>
@@ -1132,51 +1263,71 @@ export default function SystemOptimizationDashboard() {
         </div>
       )}
 
-      {/* TAB CONTENT: 5. CLEANUP HISTORY */}
+      {/* TAB 5: PERSISTED CLEANUP HISTORY */}
       {activeTab === "history" && (
         <div className="space-y-4">
-          <div className="bg-neutral-800/30 border border-neutral-800 rounded-xl p-4 flex items-center justify-between">
+          <div className="rounded-xl border p-4 flex items-center justify-between gap-3" style={subCardStyle}>
             <div>
-              <h4 className="text-sm font-semibold text-white flex items-center gap-2 mb-1">
-                <History className="w-4 h-4 text-amber-500" />
+              <h4 className="text-sm font-semibold flex items-center gap-2 mb-1" style={{ color: "var(--text-primary)" }}>
+                <History className="w-4 h-4" style={{ color: accentAmber }} />
                 Audit &amp; Cleanup History Log
               </h4>
-              <p className="text-xs text-neutral-400">
-                Audit executions, cache operations, and administrative maintenance actions.
+              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                Persisted record of audits, cache purges, memory compactions, and settings changes.
               </p>
             </div>
             <button
-              onClick={() => setCleanupLogs([])}
-              className="text-xs text-neutral-500 hover:text-neutral-300 transition-colors"
+              type="button"
+              onClick={() => clearHistoryMutation.mutate()}
+              disabled={clearHistoryMutation.isPending || cleanupLogs.length === 0}
+              className="text-xs transition-opacity hover:opacity-80 disabled:opacity-40"
+              style={{ color: "var(--text-muted)" }}
             >
               Clear Log
             </button>
           </div>
 
-          <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-            {cleanupLogs.map((log) => (
-              <div
-                key={log.id}
-                className="bg-neutral-800/40 border border-neutral-800 rounded-xl p-3 flex items-start gap-3 text-xs"
-              >
-                <div className="mt-0.5 shrink-0">
-                  {log.status === "success" ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  ) : log.status === "warning" ? (
-                    <AlertCircle className="w-4 h-4 text-amber-400" />
-                  ) : (
-                    <Info className="w-4 h-4 text-blue-400" />
-                  )}
-                </div>
-                <div className="flex-1 space-y-0.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-white">{log.action}</span>
-                    <span className="font-mono text-[10px] text-neutral-500">{log.timestamp}</span>
+          <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+            {isHistoryFetching && cleanupLogs.length === 0 ? (
+              <p className="text-xs text-center py-6" style={{ color: "var(--text-muted)" }}>
+                Loading history...
+              </p>
+            ) : cleanupLogs.length === 0 ? (
+              <p className="text-xs text-center py-6" style={{ color: "var(--text-muted)" }}>
+                No cleanup or audit events logged yet. Run an audit or cache operation to record activity.
+              </p>
+            ) : (
+              cleanupLogs.map((log) => (
+                <div
+                  key={log.id}
+                  className="border rounded-xl p-3 flex items-start gap-3 text-xs"
+                  style={subCardStyle}
+                >
+                  <div className="mt-0.5 shrink-0">
+                    {log.status === "success" ? (
+                      <CheckCircle2 className="w-4 h-4" style={{ color: accentEmerald }} />
+                    ) : log.status === "warning" ? (
+                      <AlertCircle className="w-4 h-4" style={{ color: accentAmber }} />
+                    ) : (
+                      <Info className="w-4 h-4" style={{ color: accentSky }} />
+                    )}
                   </div>
-                  <p className="text-neutral-400 text-[11px]">{log.detail}</p>
+                  <div className="flex-1 space-y-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                        {log.action}
+                      </span>
+                      <span className="font-mono text-[10px] shrink-0" style={{ color: "var(--text-muted)" }}>
+                        {formatTimestamp(log.timestamp)}
+                      </span>
+                    </div>
+                    <p className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      {log.detail}
+                    </p>
+                  </div>
                 </div>
-              </div>
-            ))}
+              ))
+            )}
           </div>
         </div>
       )}
@@ -1184,50 +1335,77 @@ export default function SystemOptimizationDashboard() {
       {/* Preview Modal */}
       <AnimatePresence>
         {previewModal && previewModal.isOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-neutral-900 border border-neutral-800 rounded-2xl p-5 max-w-lg w-full space-y-4 shadow-2xl"
+              className="border rounded-2xl p-5 max-w-lg w-full space-y-4 shadow-2xl"
+              style={cardSurfaceStyle}
             >
-              <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
-                <div className="flex items-center gap-2.5 text-amber-400">
-                  <Eye className="w-5 h-5 shrink-0" />
+              <div
+                className="flex items-center justify-between border-b pb-3"
+                style={{ borderColor: "var(--border-primary)" }}
+              >
+                <div className="flex items-center gap-2.5">
+                  <Eye className="w-5 h-5 shrink-0" style={{ color: accentAmber }} />
                   <div>
-                    <h4 className="font-bold text-white text-sm sm:text-base">{previewModal.title}</h4>
+                    <h4 className="font-bold text-sm sm:text-base" style={{ color: "var(--text-primary)" }}>
+                      {previewModal.title}
+                    </h4>
                     {previewModal.subtitle && (
-                      <p className="text-[11px] font-mono text-neutral-400">{previewModal.subtitle}</p>
+                      <p className="text-[11px] font-mono" style={{ color: "var(--text-muted)" }}>
+                        {previewModal.subtitle}
+                      </p>
                     )}
                   </div>
                 </div>
                 <button
+                  type="button"
                   onClick={() => setPreviewModal(null)}
-                  className="text-neutral-500 hover:text-white text-xs px-2 py-1 rounded-lg"
+                  className="text-xs px-2 py-1 rounded-lg hover:opacity-80"
+                  style={{ color: "var(--text-muted)" }}
                 >
                   ✕
                 </button>
               </div>
 
               {previewModal.snippet && (
-                <div className="bg-neutral-950 border border-neutral-800 rounded-xl p-3 font-mono text-xs text-amber-300 overflow-x-auto max-h-48 whitespace-pre">
+                <div
+                  className="border rounded-xl p-3 font-mono text-xs overflow-x-auto max-h-48 whitespace-pre"
+                  style={{
+                    backgroundColor: "var(--bg-card-sub)",
+                    borderColor: "var(--border-primary)",
+                    color: accentAmber,
+                  }}
+                >
                   {previewModal.snippet}
                 </div>
               )}
 
-              <p className="text-xs text-neutral-300 leading-relaxed">
+              <p className="text-xs leading-relaxed whitespace-pre-line" style={{ color: "var(--text-secondary)" }}>
                 {previewModal.details}
               </p>
 
-              <div className="flex justify-end gap-2 pt-2 border-t border-neutral-800">
+              <div
+                className="flex justify-end gap-2 pt-2 border-t"
+                style={{ borderColor: "var(--border-primary)" }}
+              >
                 <button
+                  type="button"
                   onClick={() => setPreviewModal(null)}
-                  className="px-4 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 rounded-xl text-xs font-semibold transition-colors"
+                  className="px-4 py-2 border rounded-xl text-xs font-semibold"
+                  style={{
+                    backgroundColor: "var(--bg-subtle)",
+                    borderColor: "var(--border-secondary)",
+                    color: "var(--text-primary)",
+                  }}
                 >
                   Close Preview
                 </button>
                 {previewModal.onExecute && previewModal.actionLabel && (
                   <button
+                    type="button"
                     onClick={() => previewModal.onExecute!()}
                     className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-black rounded-xl text-xs font-semibold transition-colors"
                   >
@@ -1240,36 +1418,46 @@ export default function SystemOptimizationDashboard() {
         )}
       </AnimatePresence>
 
-      {/* Delete Confirmation Modal */}
+      {/* Confirmation Modal */}
       <AnimatePresence>
         {confirmModal && confirmModal.isOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-neutral-900 border border-neutral-800 rounded-2xl p-5 max-w-md w-full space-y-4 shadow-2xl"
+              className="border rounded-2xl p-5 max-w-md w-full space-y-4 shadow-2xl"
+              style={cardSurfaceStyle}
             >
-              <div className="flex items-center gap-3 text-red-400">
+              <div className="flex items-center gap-3" style={{ color: accentDanger }}>
                 <AlertCircle className="w-6 h-6 shrink-0" />
-                <h4 className="font-bold text-white text-base">{confirmModal.title}</h4>
+                <h4 className="font-bold text-base" style={{ color: "var(--text-primary)" }}>
+                  {confirmModal.title}
+                </h4>
               </div>
-              <p className="text-xs text-neutral-300 leading-relaxed">
+              <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
                 {confirmModal.description}
               </p>
               <div className="flex justify-end gap-2 pt-2">
                 <button
+                  type="button"
                   onClick={() => setConfirmModal(null)}
-                  className="px-4 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 rounded-xl text-xs font-semibold transition-colors"
+                  className="px-4 py-2 border rounded-xl text-xs font-semibold"
+                  style={{
+                    backgroundColor: "var(--bg-subtle)",
+                    borderColor: "var(--border-secondary)",
+                    color: "var(--text-primary)",
+                  }}
                 >
                   Cancel
                 </button>
                 <button
+                  type="button"
                   onClick={() => confirmModal.action()}
                   disabled={clearMutation.isPending || executeCleanupMutation.isPending}
                   className="px-4 py-2 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-semibold transition-colors disabled:opacity-50"
                 >
-                  {clearMutation.isPending || executeCleanupMutation.isPending ? "Deleting..." : "Delete"}
+                  {clearMutation.isPending || executeCleanupMutation.isPending ? "Processing..." : "Confirm"}
                 </button>
               </div>
             </motion.div>

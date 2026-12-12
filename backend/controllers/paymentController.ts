@@ -8,25 +8,8 @@ import DemoSession from '../models/DemoSession';
 import RecycleBin from '../models/RecycleBin';
 import { getSupabase } from '../config/supabase';
 import { serverCache } from '../utils/cache';
-import {
-  getPaymentConfig,
-  savePaymentConfig,
-  calculateDueAfterClasses,
-  calculatePaymentStatus,
-} from '../utils/paymentRules';
-
-// Timezone normalization for Asia/Kolkata
-export function toKolkataDateString(dateVal: any): string {
-  if (!dateVal) return '';
-  const d = new Date(dateVal);
-  if (isNaN(d.getTime())) return '';
-  return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }); // 'YYYY-MM-DD'
-}
-
-export function toKolkataMonthKey(dateVal: any): string {
-  const dStr = toKolkataDateString(dateVal);
-  return dStr ? dStr.substring(0, 7) : ''; // 'YYYY-MM'
-}
+import { getPaymentConfig, savePaymentConfig, calculateDueAfterClasses, calculatePaymentStatus } from '../utils/paymentRules';
+import { toKolkataDateString, toKolkataMonthKey } from '../utils/dateTime';
 
 // Helper: Get completed classes count for a batch
 async function getCompletedClassesForBatch(batchId: string): Promise<number> {
@@ -410,7 +393,19 @@ export const recordPayment = async (req: Request, res: Response): Promise<void> 
 // @access  Private
 export const getPayments = async (req: Request, res: Response): Promise<void> => {
   try {
-    const cacheKey = `payments_list_${JSON.stringify(req.query)}`;
+    const filterKey = [
+      req.query.timeRange || 'all',
+      req.query.salesExecutive || req.query.closedBy || 'all',
+      req.query.status || 'all',
+      req.query.paymentMethod || 'all',
+      req.query.search || '',
+      req.query.date || '',
+      req.query.month || '',
+      req.query.year || '',
+      req.query.startDate || '',
+      req.query.endDate || '',
+    ].join('|');
+    const cacheKey = `payments_list_${filterKey}`;
     const cachedResponse = serverCache.get(cacheKey);
     if (cachedResponse) {
       res.json(cachedResponse);
@@ -419,10 +414,10 @@ export const getPayments = async (req: Request, res: Response): Promise<void> =>
 
     const [rawPayments, students, batches, completedSchedules, demoSessions, salesUsers] = await Promise.all([
       Payment.safeFind({}),
-      Student.find({}),
-      Batch.find({}),
+      Student.find({}).select('_id name email mobileNumber phone whatsappNumber parentName batch payment joiningDate createdAt'),
+      Batch.find({}).select('_id name subject numberOfSessions preCompletedClasses'),
       Schedule.find({ status: 'Completed' }).select('_id batch status'),
-      DemoSession.find({}),
+      DemoSession.find({}).select('_id salesExecutive studentEmail phoneNumber studentName'),
       (async () => {
         try {
           const { data } = await getSupabase().from('users').select('name').eq('role', 'Sales Person');

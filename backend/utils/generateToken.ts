@@ -1,16 +1,10 @@
 import jwt from 'jsonwebtoken';
 import { config } from '../config/config';
 
-export interface TokenPayload {
-  id: string;
-  role: string;
-  type?: 'access' | 'refresh';
-}
-
 /**
  * Access Token: short-lived (e.g. 24h or configurable via ACCESS_TOKEN_EXPIRES_IN)
  */
-export const generateAccessToken = (id: string, role: string): string => {
+const generateAccessToken = (id: string, role: string): string => {
   const expiresIn = (process.env.ACCESS_TOKEN_EXPIRES_IN || '24h') as jwt.SignOptions['expiresIn'];
   return jwt.sign({ id, role, type: 'access' }, config.JWT_SECRET, {
     expiresIn,
@@ -20,7 +14,7 @@ export const generateAccessToken = (id: string, role: string): string => {
 /**
  * Refresh Token: long-lived (7 days) for session maintenance
  */
-export const generateRefreshToken = (id: string, role: string): string => {
+const generateRefreshToken = (id: string, role: string): string => {
   const expiresIn = (process.env.REFRESH_TOKEN_EXPIRES_IN || '7d') as jwt.SignOptions['expiresIn'];
   return jwt.sign({ id, role, type: 'refresh' }, config.JWT_SECRET, {
     expiresIn,

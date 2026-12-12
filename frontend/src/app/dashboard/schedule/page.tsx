@@ -12,25 +12,104 @@ import { getSafeDateOnly } from "@/lib/utils";
 import { DeleteConfirmModal } from "@/components/common/DeleteConfirmModal";
 import { SuccessToast } from "@/components/common/SuccessToast";
 
-const SLOT_COLORS = [
-  { bg: "bg-amber-500/20", border: "border-amber-500/50", text: "text-amber-300", dot: "bg-amber-400" },
-  { bg: "bg-orange-500/20", border: "border-orange-500/50", text: "text-orange-300", dot: "bg-orange-400" },
-  { bg: "bg-yellow-500/20", border: "border-yellow-500/50", text: "text-yellow-300", dot: "bg-yellow-400" },
-  { bg: "bg-red-500/20", border: "border-red-500/50", text: "text-red-300", dot: "bg-red-400" },
-  { bg: "bg-emerald-500/20", border: "border-emerald-500/50", text: "text-emerald-300", dot: "bg-emerald-400" },
-  { bg: "bg-blue-500/20", border: "border-blue-500/50", text: "text-blue-300", dot: "bg-blue-400" },
+interface EventColorTheme {
+  bg: string;
+  border: string;
+  accent: string;
+  text: string;
+}
+
+const SLOT_COLORS: EventColorTheme[] = [
+  {
+    bg: "bg-blue-50 hover:bg-blue-100/80 dark:bg-blue-500/15 dark:hover:bg-blue-500/25",
+    border: "border-blue-200 dark:border-blue-500/40",
+    accent: "border-l-blue-500 dark:border-l-blue-400",
+    text: "text-blue-950 dark:text-blue-200",
+  },
+  {
+    bg: "bg-emerald-50 hover:bg-emerald-100/80 dark:bg-emerald-500/15 dark:hover:bg-emerald-500/25",
+    border: "border-emerald-200 dark:border-emerald-500/40",
+    accent: "border-l-emerald-500 dark:border-l-emerald-400",
+    text: "text-emerald-950 dark:text-emerald-200",
+  },
+  {
+    bg: "bg-violet-50 hover:bg-violet-100/80 dark:bg-violet-500/15 dark:hover:bg-violet-500/25",
+    border: "border-violet-200 dark:border-violet-500/40",
+    accent: "border-l-violet-500 dark:border-l-violet-400",
+    text: "text-violet-950 dark:text-violet-200",
+  },
+  {
+    bg: "bg-rose-50 hover:bg-rose-100/80 dark:bg-rose-500/15 dark:hover:bg-rose-500/25",
+    border: "border-rose-200 dark:border-rose-500/40",
+    accent: "border-l-rose-500 dark:border-l-rose-400",
+    text: "text-rose-950 dark:text-rose-200",
+  },
+  {
+    bg: "bg-amber-50 hover:bg-amber-100/80 dark:bg-amber-500/15 dark:hover:bg-amber-500/25",
+    border: "border-amber-200 dark:border-amber-500/40",
+    accent: "border-l-amber-500 dark:border-l-amber-400",
+    text: "text-amber-950 dark:text-amber-200",
+  },
+  {
+    bg: "bg-cyan-50 hover:bg-cyan-100/80 dark:bg-cyan-500/15 dark:hover:bg-cyan-500/25",
+    border: "border-cyan-200 dark:border-cyan-500/40",
+    accent: "border-l-cyan-500 dark:border-l-cyan-400",
+    text: "text-cyan-950 dark:text-cyan-200",
+  },
+  {
+    bg: "bg-indigo-50 hover:bg-indigo-100/80 dark:bg-indigo-500/15 dark:hover:bg-indigo-500/25",
+    border: "border-indigo-200 dark:border-indigo-500/40",
+    accent: "border-l-indigo-500 dark:border-l-indigo-400",
+    text: "text-indigo-950 dark:text-indigo-200",
+  },
+  {
+    bg: "bg-teal-50 hover:bg-teal-100/80 dark:bg-teal-500/15 dark:hover:bg-teal-500/25",
+    border: "border-teal-200 dark:border-teal-500/40",
+    accent: "border-l-teal-500 dark:border-l-teal-400",
+    text: "text-teal-950 dark:text-teal-200",
+  },
+  {
+    bg: "bg-fuchsia-50 hover:bg-fuchsia-100/80 dark:bg-fuchsia-500/15 dark:hover:bg-fuchsia-500/25",
+    border: "border-fuchsia-200 dark:border-fuchsia-500/40",
+    accent: "border-l-fuchsia-500 dark:border-l-fuchsia-400",
+    text: "text-fuchsia-950 dark:text-fuchsia-200",
+  },
+  {
+    bg: "bg-orange-50 hover:bg-orange-100/80 dark:bg-orange-500/15 dark:hover:bg-orange-500/25",
+    border: "border-orange-200 dark:border-orange-500/40",
+    accent: "border-l-orange-500 dark:border-l-orange-400",
+    text: "text-orange-950 dark:text-orange-200",
+  },
+  {
+    bg: "bg-sky-50 hover:bg-sky-100/80 dark:bg-sky-500/15 dark:hover:bg-sky-500/25",
+    border: "border-sky-200 dark:border-sky-500/40",
+    accent: "border-l-sky-500 dark:border-l-sky-400",
+    text: "text-sky-950 dark:text-sky-200",
+  },
+  {
+    bg: "bg-lime-50 hover:bg-lime-100/80 dark:bg-lime-500/15 dark:hover:bg-lime-500/25",
+    border: "border-lime-200 dark:border-lime-500/40",
+    accent: "border-l-lime-500 dark:border-l-lime-400",
+    text: "text-lime-950 dark:text-lime-200",
+  },
 ];
 
 // Dedicated distinct theme for Rescheduled classes
-const RESCHEDULED_COLOR = {
-  bg: "bg-purple-900/30 hover:bg-purple-900/45",
-  border: "border-purple-500/60",
-  text: "text-purple-300",
-  dot: "bg-purple-400",
-  badgeBg: "bg-purple-500/25",
-  badgeText: "text-purple-200",
-  badgeBorder: "border-purple-500/40",
+const RESCHEDULED_COLOR: EventColorTheme = {
+  bg: "bg-purple-50 hover:bg-purple-100/80 dark:bg-purple-900/30 dark:hover:bg-purple-900/45",
+  border: "border-purple-200 dark:border-purple-500/60",
+  accent: "border-l-purple-500 dark:border-l-purple-400",
+  text: "text-purple-950 dark:text-purple-200",
 };
+
+function hashEventKey(input: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
 
 const STATUS_OPTIONS = ["Scheduled", "Completed", "Cancelled", "Rescheduled"];
 
@@ -517,9 +596,10 @@ export default function SchedulePage() {
     return Array.from({ length: maxH - minH + 1 }, (_, i) => i + minH);
   }, [filteredSchedules]);
 
-  const { cellEventMap, dayEventsMap } = useMemo(() => {
+  const { cellEventMap, dayEventsMap, eventColorMap } = useMemo(() => {
     const cellMap = new Map<string, PopulatedScheduleEntry[]>();
     const dayMap = new Map<string, PopulatedScheduleEntry[]>();
+    const colorMap = new Map<string, EventColorTheme>();
 
     for (const s of filteredSchedules) {
       if (!s.date) continue;
@@ -544,9 +624,36 @@ export default function SchedulePage() {
       list.push(s);
     }
 
+    // Assign a distinct color to each event on the calendar, preventing collisions on the same day
+    for (const [, list] of dayMap.entries()) {
+      const sortedDayList = [...list].sort(
+        (a: any, b: any) =>
+          (a.startTime || "").localeCompare(b.startTime || "") ||
+          String(a._id || "").localeCompare(String(b._id || ""))
+      );
+      const usedOnDay = new Set<number>();
+      for (const ev of sortedDayList) {
+        if (ev.status === "Rescheduled") continue;
+        const key = String(ev._id || `${ev.date}_${ev.startTime}_${ev.batch?._id || ev.batch || ""}`);
+        let idx = hashEventKey(key) % SLOT_COLORS.length;
+        if (usedOnDay.has(idx) && usedOnDay.size < SLOT_COLORS.length) {
+          for (let step = 1; step < SLOT_COLORS.length; step++) {
+            const candidate = (idx + step) % SLOT_COLORS.length;
+            if (!usedOnDay.has(candidate)) {
+              idx = candidate;
+              break;
+            }
+          }
+        }
+        usedOnDay.add(idx);
+        colorMap.set(key, SLOT_COLORS[idx]);
+      }
+    }
+
     return {
       cellEventMap: cellMap,
       dayEventsMap: dayMap,
+      eventColorMap: colorMap,
     };
   }, [filteredSchedules]);
 
@@ -563,16 +670,12 @@ export default function SchedulePage() {
     return [...list].sort((a: any, b: any) => a.startTime.localeCompare(b.startTime));
   };
 
-  const colorForIndex = (id: string) => {
-    const idx = id ? id.charCodeAt(id.length - 1) % SLOT_COLORS.length : 0;
-    return SLOT_COLORS[idx];
-  };
-
-  const getEventColor = (event: any) => {
+  const getEventColor = (event: any): EventColorTheme => {
     if (event?.status === "Rescheduled") {
       return RESCHEDULED_COLOR;
     }
-    return colorForIndex(event?._id || "");
+    const key = String(event?._id || `${event?.date}_${event?.startTime}_${event?.batch?._id || event?.batch || ""}`);
+    return eventColorMap.get(key) || SLOT_COLORS[hashEventKey(key) % SLOT_COLORS.length];
   };
 
   const getRescheduledTargetInfo = (event: any): { targetText: string; shortText: string } | null => {
@@ -816,41 +919,47 @@ export default function SchedulePage() {
                             <div
                               key={event._id}
                               onClick={(e) => { e.stopPropagation(); openEdit(event); }}
-                              className={`px-2 py-1.5 rounded-lg border border-transparent hover:border-current ${color.bg} border-l-2 ${color.border} cursor-pointer hover:brightness-110 transition-all`}
-                              title={isRescheduled && rescheduledInfo ? `${rescheduledInfo.targetText} (${event.startTime})` : `${event.startTime} - ${event.subject || event.batch?.name}`}
+                              className={`px-2 py-1.5 rounded-lg border border-l-[3px] ${color.bg} ${color.border} ${color.accent} cursor-pointer hover:shadow-sm transition-all`}
+                              title={isRescheduled && rescheduledInfo ? `${rescheduledInfo.targetText} (${event.startTime})` : `${event.startTime} - ${event.batch?.name || "Class"}`}
                             >
-                              <div className={`text-[10px] font-bold truncate ${color.text} flex justify-between items-center gap-1.5`}>
-                                <span className="truncate">{event.batch?.name || "Class"}</span>
-                                <span className="shrink-0 opacity-75 text-[9px] font-medium">{event.startTime}</span>
+                              <div className={`text-[10px] font-bold ${color.text} flex justify-between items-center gap-1.5`}>
+                                <span className="truncate min-w-0">{event.batch?.name || "Class"}</span>
+                                <span className="shrink-0 opacity-80 text-[9px] font-medium">{event.startTime}</span>
                               </div>
-                              <div className="flex items-center justify-between gap-1 mt-0.5">
-                                <div className={`text-[9px] truncate opacity-60 ${color.text} flex items-center gap-1`}>
-                                  <User className="w-2.5 h-2.5" />
-                                  {event.teacher?.name}
-                                </div>
-                                <div className="flex items-center gap-1 shrink-0">
+                              <div className={`text-[9px] truncate opacity-80 ${color.text} flex items-center gap-1 mt-0.5`}>
+                                <User className="w-2.5 h-2.5 shrink-0" />
+                                <span className="truncate">{event.teacher?.name || "Teacher"}</span>
+                              </div>
+                              {(event.sessionNumber || event.isExtraClass || event.status === "Completed" || event.status === "Cancelled" || isRescheduled) && (
+                                <div className="flex flex-wrap items-center gap-1 mt-1">
                                   {event.sessionNumber && (
-                                    <span className="text-[8px] px-1 py-0.2 rounded font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                    <span className="text-[8px] px-1 py-0.2 rounded font-bold bg-amber-100 text-amber-800 border border-amber-300 dark:bg-amber-500/20 dark:text-amber-300 dark:border-amber-500/30">
                                       #{event.sessionNumber}
                                     </span>
                                   )}
                                   {event.isExtraClass && (
-                                    <span className="text-[8px] px-1 py-0.2 rounded font-bold bg-purple-500/30 text-purple-200 border border-purple-500/40">
+                                    <span className="text-[8px] px-1 py-0.2 rounded font-bold bg-purple-100 text-purple-800 border border-purple-300 dark:bg-purple-500/30 dark:text-purple-200 dark:border-purple-500/40">
                                       ⭐ Extra Class
                                     </span>
                                   )}
                                   {event.status === "Completed" ? (
-                                    <span className="text-[8px] text-emerald-400 font-semibold">✓ Completed</span>
+                                    <span className="text-[8px] px-1 py-0.2 rounded font-semibold bg-emerald-100 text-emerald-800 border border-emerald-300 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/30">
+                                      ✓ Completed
+                                    </span>
                                   ) : event.status === "Cancelled" ? (
-                                    <span className="text-[8px] text-red-400 font-semibold">✕ Cancelled</span>
+                                    <span className="text-[8px] px-1 py-0.2 rounded font-semibold bg-red-100 text-red-700 border border-red-300 dark:bg-red-500/20 dark:text-red-300 dark:border-red-500/30">
+                                      ✕ Cancelled
+                                    </span>
                                   ) : isRescheduled ? (
-                                    <span className="text-[8px] text-purple-300 font-semibold flex items-center gap-0.5">⟳ Rescheduled</span>
+                                    <span className="text-[8px] px-1 py-0.2 rounded font-semibold bg-purple-100 text-purple-800 border border-purple-300 dark:bg-purple-500/20 dark:text-purple-300 dark:border-purple-500/30 flex items-center gap-0.5">
+                                      ⟳ Rescheduled
+                                    </span>
                                   ) : null}
                                 </div>
-                              </div>
+                              )}
                               {isRescheduled && rescheduledInfo && (
-                                <div className="mt-1 px-1.5 py-0.5 rounded bg-purple-950/70 border border-purple-500/40 text-[9px] text-purple-200 font-medium truncate flex items-center gap-1 shadow-sm">
-                                  <Clock className="w-2.5 h-2.5 text-purple-400 shrink-0" />
+                                <div className="mt-1 px-1.5 py-0.5 rounded bg-purple-100 border border-purple-300 text-[9px] text-purple-800 dark:bg-purple-950/70 dark:border-purple-500/40 dark:text-purple-200 font-medium truncate flex items-center gap-1 shadow-sm">
+                                  <Clock className="w-2.5 h-2.5 text-purple-600 dark:text-purple-400 shrink-0" />
                                   <span className="truncate">{rescheduledInfo.shortText}</span>
                                 </div>
                               )}
@@ -929,71 +1038,69 @@ export default function SchedulePage() {
                                     key={event._id}
                                     initial={{ opacity: 0, scale: 0.96 }}
                                     animate={{ opacity: 1, scale: 1 }}
-                                    className={`relative rounded-xl border ${color.bg} ${color.border} p-2 overflow-hidden group/item cursor-default shadow-sm`}
+                                    className={`relative rounded-xl border border-l-[3px] ${color.bg} ${color.border} ${color.accent} p-2 overflow-hidden group/item cursor-default shadow-sm transition-colors`}
                                   >
                                     {/* Event content */}
-                                    <div className="flex items-center justify-between gap-1">
-                                      <span className={`text-[11px] font-bold truncate leading-tight ${color.text}`}>
-                                        {event.batch?.name || (typeof event.batch === "string" ? event.batch : "Class")}
-                                      </span>
-                                      <div className="flex items-center gap-1 shrink-0">
+                                    <div
+                                      className={`text-[11px] font-bold truncate leading-tight ${color.text}`}
+                                      title={event.batch?.name || (typeof event.batch === "string" ? event.batch : "Class")}
+                                    >
+                                      {event.batch?.name || (typeof event.batch === "string" ? event.batch : "Class")}
+                                    </div>
+
+                                    <div className={`text-[10px] truncate opacity-80 ${color.text} mt-0.5`}>
+                                      {event.teacher?.name || (typeof event.teacher === "string" ? event.teacher : "Teacher")}
+                                    </div>
+
+                                    <div className={`text-[9px] truncate opacity-75 ${color.text} mt-0.5`}>
+                                      {event.startTime} – {event.endTime}
+                                    </div>
+
+                                    {(event.sessionNumber || event.isExtraClass || event.status === "Completed" || event.status === "Cancelled" || isRescheduled) && (
+                                      <div className="flex flex-wrap items-center gap-1 mt-1">
                                         {event.sessionNumber && (
-                                          <span className="text-[8px] px-1 py-0.5 rounded font-bold shrink-0 bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                          <span className="text-[8px] px-1 py-0.5 rounded font-bold shrink-0 bg-amber-100 text-amber-800 border border-amber-300 dark:bg-amber-500/20 dark:text-amber-300 dark:border-amber-500/30">
                                             Class #{event.sessionNumber}
                                           </span>
                                         )}
                                         {event.isExtraClass && (
-                                          <span className="text-[8px] px-1 py-0.5 rounded font-bold shrink-0 bg-purple-500/30 text-purple-200 border border-purple-500/40">
+                                          <span className="text-[8px] px-1 py-0.5 rounded font-bold shrink-0 bg-purple-100 text-purple-800 border border-purple-300 dark:bg-purple-500/30 dark:text-purple-200 dark:border-purple-500/40">
                                             ⭐ Extra Class {event.startTime && event.endTime ? `(${event.startTime}–${event.endTime})` : ""}
                                           </span>
                                         )}
                                         {event.status === "Completed" ? (
-                                          <span className="text-[8px] px-1 py-0.5 rounded font-semibold shrink-0 bg-emerald-500/30 text-emerald-300 border border-emerald-500/40">
+                                          <span className="text-[8px] px-1 py-0.5 rounded font-semibold shrink-0 bg-emerald-100 text-emerald-800 border border-emerald-300 dark:bg-emerald-500/30 dark:text-emerald-300 dark:border-emerald-500/40">
                                             ✓ Completed{event.attendance && event.attendance.length > 0 ? ` (${event.attendance.filter((a: any) => a.isPresent).length}/${event.attendance.length} P)` : ''}
                                           </span>
                                         ) : event.status === "Cancelled" ? (
-                                          <span className="text-[8px] px-1 py-0.5 rounded font-semibold shrink-0 bg-red-500/30 text-red-300">
+                                          <span className="text-[8px] px-1 py-0.5 rounded font-semibold shrink-0 bg-red-100 text-red-700 border border-red-300 dark:bg-red-500/30 dark:text-red-300 dark:border-red-500/40">
                                             ✕ Cancelled
                                           </span>
                                         ) : isRescheduled ? (
-                                          <span className="text-[8px] px-1.5 py-0.5 rounded font-semibold shrink-0 bg-purple-500/30 text-purple-200 border border-purple-500/40 flex items-center gap-1">
-                                            <Clock className="w-2.5 h-2.5 text-purple-300" /> Rescheduled
+                                          <span className="text-[8px] px-1.5 py-0.5 rounded font-semibold shrink-0 bg-purple-100 text-purple-800 border border-purple-300 dark:bg-purple-500/30 dark:text-purple-200 dark:border-purple-500/40 flex items-center gap-1">
+                                            <Clock className="w-2.5 h-2.5 text-purple-600 dark:text-purple-300" /> Rescheduled
                                           </span>
                                         ) : null}
                                       </div>
-                                    </div>
-
-                                    <div className={`text-[10px] truncate opacity-70 ${color.text} mt-0.5`}>
-                                      {event.teacher?.name || (typeof event.teacher === "string" ? event.teacher : "Teacher")}
-                                    </div>
+                                    )}
 
                                     {/* Distinct banner marking the scheduled day for rescheduled classes */}
                                     {isRescheduled && rescheduledInfo && (
-                                      <div className="mt-1 px-2 py-1 rounded-lg bg-purple-950/70 border border-purple-500/40 text-[10px] text-purple-200 font-medium flex items-center gap-1.5 shadow-sm">
-                                        <Clock className="w-3 h-3 text-purple-400 shrink-0" />
+                                      <div className="mt-1 px-2 py-1 rounded-lg bg-purple-100 border border-purple-300 text-[10px] text-purple-900 dark:bg-purple-950/70 dark:border-purple-500/40 dark:text-purple-200 font-medium flex items-center gap-1.5 shadow-sm">
+                                        <Clock className="w-3 h-3 text-purple-600 dark:text-purple-400 shrink-0" />
                                         <span className="truncate">
-                                          <strong className="text-purple-100 font-semibold">{rescheduledInfo.targetText}</strong>
+                                          <strong className="font-semibold">{rescheduledInfo.targetText}</strong>
                                         </span>
                                       </div>
                                     )}
 
                                     {/* Mark indicator on the newly scheduled class on the target day */}
                                     {!isRescheduled && event.notes && event.notes.startsWith("Rescheduled from") && (
-                                      <div className="mt-1 px-2 py-0.5 rounded bg-neutral-800/80 border border-neutral-700/80 text-[9px] text-amber-300/90 font-medium flex items-center gap-1">
-                                        <Clock className="w-2.5 h-2.5 shrink-0 text-amber-400" />
+                                      <div className="mt-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-[9px] text-amber-800 dark:bg-neutral-800/80 dark:border-neutral-700/80 dark:text-amber-300/90 font-medium flex items-center gap-1">
+                                        <Clock className="w-2.5 h-2.5 shrink-0 text-amber-600 dark:text-amber-400" />
                                         <span className="truncate">{event.notes.split(".")[0]}</span>
                                       </div>
                                     )}
-
-                                    {event.subject && (
-                                      <div className="text-[9px] truncate font-medium border border-amber-500/20 px-1 py-0.5 rounded bg-black/30 text-amber-300 inline-block mt-0.5 max-w-full">
-                                        Topic: {event.subject}
-                                      </div>
-                                    )}
-
-                                    <div className={`text-[9px] truncate opacity-50 ${color.text} mt-0.5`}>
-                                      {event.startTime} – {event.endTime}
-                                    </div>
 
                                     {/* Action buttons (hover) */}
                                     <div className="absolute bottom-1 right-1 flex gap-1 opacity-0 group-hover/item:opacity-100 transition-opacity">
@@ -1003,10 +1110,10 @@ export default function SchedulePage() {
                                           target="_blank"
                                           rel="noreferrer"
                                           onClick={(e) => e.stopPropagation()}
-                                          className="p-1 rounded bg-blue-500/30 hover:bg-blue-500/50 transition-colors"
+                                          className="p-1 rounded bg-blue-100 hover:bg-blue-200 dark:bg-blue-500/30 dark:hover:bg-blue-500/50 transition-colors"
                                           title="Join Meeting"
                                         >
-                                          <LinkIcon className="w-2.5 h-2.5 text-blue-300" />
+                                          <LinkIcon className="w-2.5 h-2.5 text-blue-700 dark:text-blue-300" />
                                         </a>
                                       )}
                                       {canEditSchedule(event) && (
@@ -1014,15 +1121,15 @@ export default function SchedulePage() {
                                           {event.status === "Completed" && (
                                             <button
                                               onClick={(e) => { e.stopPropagation(); openEdit(event); }}
-                                              className="p-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 transition-colors"
+                                              className="p-1 rounded bg-emerald-100 hover:bg-emerald-200 dark:bg-emerald-500/20 dark:hover:bg-emerald-500/30 transition-colors"
                                               title="View / Edit Attendance"
                                             >
-                                              <Users className="w-2.5 h-2.5 text-emerald-300" />
+                                              <Users className="w-2.5 h-2.5 text-emerald-700 dark:text-emerald-300" />
                                             </button>
                                           )}
                                           <button
                                             onClick={(e) => { e.stopPropagation(); openEdit(event); }}
-                                            className="p-1 rounded bg-white/10 hover:bg-white/20 transition-colors"
+                                            className="p-1 rounded bg-black/5 hover:bg-black/10 dark:bg-white/10 dark:hover:bg-white/20 transition-colors"
                                             title={isTeacher ? "Add session notes / topic" : "Edit Class"}
                                           >
                                             <Edit2 className={`w-2.5 h-2.5 ${color.text}`} />
@@ -1030,9 +1137,9 @@ export default function SchedulePage() {
                                           {!isTeacher && (
                                             <button
                                               onClick={(e) => { e.stopPropagation(); setDeleteConfirm(event._id); }}
-                                              className="p-1 rounded bg-red-500/20 hover:bg-red-500/40 transition-colors"
+                                              className="p-1 rounded bg-red-100 hover:bg-red-200 dark:bg-red-500/20 dark:hover:bg-red-500/40 transition-colors"
                                             >
-                                              <Trash2 className="w-2.5 h-2.5 text-red-300" />
+                                              <Trash2 className="w-2.5 h-2.5 text-red-700 dark:text-red-300" />
                                             </button>
                                           )}
                                         </>

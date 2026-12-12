@@ -11,23 +11,24 @@ import DemoSession from '../models/DemoSession';
 import { calculateDueAfterClasses, calculatePaymentStatus } from '../utils/paymentRules';
 import { AuthRequest } from '../middleware/authMiddleware';
 import { serverCache, deleteDiskCache } from '../utils/cache';
-import { generateSchedulesForBatch, generateRestartedSchedulesForBatch, normalizeDateOnlyToUtc, computeEndTime, getSlotTimingForDay, DAY_INDEX, syncBatchTeacherAndCalendar } from './batchController';
-import { getKolkataNow, checkTeacherConflict, checkIntervalConflict } from '../utils/scheduleHelper';
+import {
+  DAY_INDEX,
+  normalizeDateOnlyToUtc,
+  computeEndTime,
+  getKolkataNow,
+  escapeRegex,
+  extractLevel,
+  extractLevelNumber,
+} from '../utils/dateTime';
+import {
+  getSlotTimingForDay,
+  generateSchedulesForBatch,
+  generateRestartedSchedulesForBatch,
+  syncBatchTeacherAndCalendar,
+} from '../services/batchScheduleService';
+import { syncStudentBatchSchedules, findExistingStudent } from '../services/studentSyncService';
+import { checkTeacherConflict, checkIntervalConflict } from '../utils/scheduleHelper';
 import RecycleBin from '../models/RecycleBin';
-
-export function extractLevel(text?: string, fallback = 'Level 1'): string {
-  if (!text) return fallback;
-  const match = text.match(/level\s*[-]?\s*(\d+)/i) || text.match(/lvl\s*[-]?\s*(\d+)/i);
-  return match ? `Level ${match[1]}` : fallback;
-}
-
-export function extractLevelNumber(text?: string): number | null {
-  if (!text) return null;
-  const match = text.match(/level\s*[-]?\s*(\d+)/i) || text.match(/lvl\s*[-]?\s*(\d+)/i);
-  if (!match) return null;
-  const parsed = parseInt(match[1], 10);
-  return isNaN(parsed) ? null : parsed;
-}
 
 export const uploadStudents = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -248,7 +249,7 @@ export const getStudentsByBatch = async (req: Request, res: Response): Promise<v
       students = Array.from(studentMap.values());
     }
 
-    const includeDropped = req.query.includeDropped === 'true';
+    const includeDropped = req.query?.includeDropped === 'true';
     if (!includeDropped) {
       students = students.filter((s: any) => s.status !== 'Dropped');
     }
@@ -314,7 +315,7 @@ export const getAllStudents = async (req: any, res: Response): Promise<void> => 
   }
 };
 
-export const STUDENT_BATCH_POPULATE_FIELDS =
+const STUDENT_BATCH_POPULATE_FIELDS =
   'name subject status assignedTeacher numberOfSessions timing dayTimings timeMode days durationMinutes startDate meetingLink studentsCount preCompletedClasses preRestartCompletedClasses isRestarted lastRestartDate restartedFromBatch isRetention';
 
 export const getStudentById = async (req: Request, res: Response): Promise<void> => {
@@ -346,203 +347,6 @@ const studentSchema = z.object({
   assignedTutor: z.string().optional(),
   status: z.enum(['Active', 'Dropped', 'Completed', 'Inactive']).optional().or(z.string().optional()),
 });
-
-export const escapeRegex = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-export async function syncStudentBatchSchedules(
-  studentId: string,
-  newBatchId?: string,
-  oldBatchId?: string
-): Promise<void> {
-  // 1. If moved from an old batch, remove student from Scheduled classes of that old batch
-  if (oldBatchId && oldBatchId !== newBatchId) {
-    try {
-      const oldFutureSchedules = await Schedule.find({
-        batch: oldBatchId,
-        status: 'Scheduled',
-      });
-      for (const os of oldFutureSchedules) {
-        if (Array.isArray(os.attendance)) {
-          const filtered = os.attendance.filter(
-            (a: any) => (a.studentId?._id || a.studentId || '').toString() !== studentId
-          );
-          if (filtered.length !== os.attendance.length) {
-            os.attendance = filtered;
-            await os.save();
-          }
-        }
-      }
-    } catch (err: any) {
-      console.warn('Failed to remove student from old batch future schedules:', err?.message);
-    }
-  }
-
-  // 2. If assigned to a new batch, ensure student and batch schedules are synchronized
-  if (newBatchId) {
-    try {
-      const [batchDoc, studentDoc] = await Promise.all([
-        Batch.findById(newBatchId),
-        Student.findById(studentId),
-      ]);
-
-      if (batchDoc) {
-        if (
-          ['Paused', 'Dropped', 'Cancelled', 'Archived'].includes(batchDoc.status) ||
-          studentDoc?.status === 'Paused' ||
-          studentDoc?.status === 'Dropped'
-        ) {
-          return;
-        }
-
-        // Automatically assign batch teacher to student if student tutor is missing or needs sync
-        const batchTeacherId = batchDoc.assignedTeacher?._id
-          ? batchDoc.assignedTeacher._id.toString()
-          : (batchDoc.assignedTeacher ? batchDoc.assignedTeacher.toString() : '');
-
-        if (studentDoc && batchTeacherId) {
-          const currentTutorId = studentDoc.assignedTutor?._id
-            ? studentDoc.assignedTutor._id.toString()
-            : (studentDoc.assignedTutor ? studentDoc.assignedTutor.toString() : '');
-          if (currentTutorId !== batchTeacherId) {
-            studentDoc.assignedTutor = batchTeacherId;
-            await studentDoc.save();
-          }
-        }
-
-        const existingSchedules = await Schedule.find({ batch: batchDoc._id });
-        const activeExistingSchedules = existingSchedules.filter((s: any) => !s.isArchived && s.status !== 'Archived' && s.status !== 'Paused');
-        const scheduledClasses = activeExistingSchedules.filter((s: any) => s.status === 'Scheduled');
-
-        const hasTiming =
-          (batchDoc.timing?.startTime && batchDoc.timing?.endTime) ||
-          (batchDoc.dayTimings && typeof batchDoc.dayTimings === 'object' && Object.keys(batchDoc.dayTimings).length > 0) ||
-          batchDoc.timing?.startTime;
-
-        const targetSessions = (studentDoc?.classesNeeded && Number(studentDoc.classesNeeded) > 0)
-          ? Number(studentDoc.classesNeeded)
-          : (batchDoc.numberOfSessions && Number(batchDoc.numberOfSessions) > 0 ? Number(batchDoc.numberOfSessions) : 0);
-
-        const isRestartedBatch = Boolean(
-          batchDoc.isRestarted || batchDoc.restartedFromBatch || batchDoc.lastRestartDate
-        );
-
-        if (scheduledClasses.length === 0 && batchDoc.startDate && batchDoc.days?.length && hasTiming) {
-          // No scheduled classes yet, auto-generate calendar starting from batch.startDate
-          if (isRestartedBatch) {
-            const totalS = targetSessions > 0 ? targetSessions : 15;
-            const completedS = Math.max(
-              Number(batchDoc.preCompletedClasses) || 0,
-              existingSchedules.filter((s: any) => s.status === 'Completed').length
-            );
-            await generateRestartedSchedulesForBatch({
-              batch: batchDoc,
-              restartDateUtc: normalizeDateOnlyToUtc(batchDoc.lastRestartDate || batchDoc.startDate) || new Date(),
-              completedCount: completedS,
-              totalSessions: totalS,
-              studentId,
-            });
-          } else {
-            await generateSchedulesForBatch(batchDoc, batchDoc.preCompletedClasses || 0, studentId, targetSessions);
-          }
-        } else {
-          // Schedules already exist:
-          // A) Ensure student is added to attendance for all Scheduled classes
-          for (const sched of scheduledClasses) {
-            let modified = false;
-            const att = Array.isArray(sched.attendance) ? [...sched.attendance] : [];
-            const exists = att.some(
-              (a: any) => (a.studentId?._id || a.studentId || '').toString() === studentId
-            );
-            if (!exists) {
-              att.push({ studentId, isPresent: false, date: sched.date });
-              sched.attendance = att;
-              modified = true;
-            }
-
-            // Ensure scheduled class teacher matches batch assigned teacher
-            if (batchTeacherId) {
-              const schedTeacherId = sched.teacher?._id
-                ? sched.teacher._id.toString()
-                : (sched.teacher ? sched.teacher.toString() : '');
-              if (schedTeacherId !== batchTeacherId) {
-                sched.teacher = batchTeacherId;
-                modified = true;
-              }
-            }
-
-            if (modified) {
-              await sched.save();
-            }
-          }
-
-          // B) If student needs more sessions than existing classes, generate the remaining sessions!
-          const existingCompletedCount = existingSchedules.filter((s: any) => s.status === 'Completed').length;
-          const totalExisting = existingCompletedCount + scheduledClasses.length;
-          if (targetSessions > 0 && totalExisting < targetSessions && batchDoc.startDate && batchDoc.days?.length && hasTiming) {
-            if (isRestartedBatch) {
-              const completedS = Math.max(
-                Number(batchDoc.preCompletedClasses) || 0,
-                existingCompletedCount
-              );
-              await generateRestartedSchedulesForBatch({
-                batch: batchDoc,
-                restartDateUtc: normalizeDateOnlyToUtc(batchDoc.lastRestartDate || batchDoc.startDate) || new Date(),
-                completedCount: completedS,
-                totalSessions: targetSessions,
-                studentId,
-              });
-            } else {
-              await generateSchedulesForBatch(batchDoc, batchDoc.preCompletedClasses || 0, studentId, targetSessions);
-            }
-          }
-        }
-      }
-    } catch (err: any) {
-      console.warn('Failed to sync student to new batch schedules:', err?.message);
-    }
-  }
-
-  serverCache.clearPattern('schedules_');
-  serverCache.clearPattern('students_');
-  serverCache.clearPattern('batches_');
-  serverCache.clearPattern('stats_');
-  serverCache.delete('teachers_all');
-  deleteDiskCache('schedules_all');
-}
-
-export async function findExistingStudent(studentName: string, studentEmail?: string, phoneNumber?: string) {
-  const cleanEmail = studentEmail ? String(studentEmail).trim().toLowerCase() : '';
-  const cleanPhone = phoneNumber ? String(phoneNumber).replace(/\D/g, '') : '';
-  const cleanName = studentName ? String(studentName).trim() : '';
-
-  // 1. Try matching by email
-  if (cleanEmail) {
-    const byEmail = await Student.findOne({ email: cleanEmail });
-    if (byEmail) return byEmail;
-  }
-
-  // 2. Try matching by phone
-  if (cleanPhone && cleanPhone.length >= 8) {
-    const allStudents = await Student.find({}).select('_id name mobileNumber email batch pastBatches');
-    const last10 = cleanPhone.slice(-10);
-    const byPhone = allStudents.find((s: any) => {
-      const p = String(s.mobileNumber || '').replace(/\D/g, '');
-      return p.length >= 8 && p.slice(-10) === last10;
-    });
-    if (byPhone) return Student.findById(byPhone._id);
-  }
-
-  // 3. Try matching by normalized name (case-insensitive & trimmed)
-  if (cleanName) {
-    const escaped = escapeRegex(cleanName);
-    const byName = await Student.findOne({
-      name: { $regex: `^\\s*${escaped}\\s*$`, $options: 'i' }
-    });
-    if (byName) return byName;
-  }
-
-  return null;
-}
 
 export const createStudent = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
@@ -1688,6 +1492,7 @@ export const correctStudentProgress = async (req: AuthRequest, res: Response): P
         backCursor.setUTCDate(backCursor.getUTCDate() - 1);
         let backDaysScanned = 0;
 
+        const completedDocsToCreate: any[] = [];
         while (existingCompletedCount < completed && backDaysScanned < 300) {
           if (dayIndexes.has(backCursor.getUTCDay())) {
             const bTime = backCursor.getTime();
@@ -1697,7 +1502,7 @@ export const correctStudentProgress = async (req: AuthRequest, res: Response): P
               const eTime = slotTiming.endTime || computeEndTime(sTime, 60);
               const dateKey = backCursor.toISOString().split('T')[0];
 
-              await Schedule.create({
+              completedDocsToCreate.push({
                 _id: `sched_${batch._id}_${dateKey}_${sTime.replace(':', '')}`,
                 batch: batch._id,
                 teacher: teacherId,
@@ -1718,6 +1523,9 @@ export const correctStudentProgress = async (req: AuthRequest, res: Response): P
           }
           backCursor.setUTCDate(backCursor.getUTCDate() - 1);
           backDaysScanned++;
+        }
+        if (completedDocsToCreate.length > 0) {
+          await Schedule.insertMany(completedDocsToCreate);
         }
       }
     }

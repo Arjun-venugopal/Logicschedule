@@ -1,5 +1,3 @@
-import fs from 'fs';
-import path from 'path';
 import crypto from 'crypto';
 import { getSupabase } from '../config/supabase';
 import { serverCache } from '../utils/cache';
@@ -52,45 +50,46 @@ export interface IBinItem {
   restoredAt?: string;
 }
 
-const LOCAL_STORAGE_DIR = path.join(__dirname, '..', 'data');
-const LOCAL_STORAGE_FILE = path.join(LOCAL_STORAGE_DIR, 'recycleBinStore.json');
+const MISSING_TABLE_MESSAGE =
+  "Supabase table 'public.recycle_bin' is missing. Run the recycle_bin DDL in backend/supabase_schema.sql in the Supabase SQL Editor.";
+
+function isMissingTableError(err: any): boolean {
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    err?.code === 'PGRST205' ||
+    err?.code === '42P01' ||
+    msg.includes('schema cache') ||
+    msg.includes('does not exist')
+  );
+}
+
+function throwRecycleBinError(err: any): never {
+  if (isMissingTableError(err)) {
+    throw new Error(MISSING_TABLE_MESSAGE);
+  }
+  throw err;
+}
 
 class RecycleBinModel {
-  constructor() {
-    this._ensureStoreExists();
-  }
+  private missingTableWarned = false;
 
-  private _ensureStoreExists(): void {
-    try {
-      if (!fs.existsSync(LOCAL_STORAGE_DIR)) {
-        fs.mkdirSync(LOCAL_STORAGE_DIR, { recursive: true });
-      }
-      if (!fs.existsSync(LOCAL_STORAGE_FILE)) {
-        fs.writeFileSync(LOCAL_STORAGE_FILE, JSON.stringify([], null, 2), 'utf-8');
-      }
-    } catch (err) {
-      console.error('[RecycleBin] Error ensuring store exists:', err);
-    }
-  }
-
-  private _readLocal(): IBinItem[] {
-    try {
-      if (fs.existsSync(LOCAL_STORAGE_FILE)) {
-        const raw = fs.readFileSync(LOCAL_STORAGE_FILE, 'utf-8');
-        return JSON.parse(raw) || [];
-      }
-    } catch (err) {
-      console.error('[RecycleBin] Error reading store:', err);
-    }
-    return [];
-  }
-
-  private _writeLocal(records: IBinItem[]): void {
-    try {
-      fs.writeFileSync(LOCAL_STORAGE_FILE, JSON.stringify(records, null, 2), 'utf-8');
-    } catch (err) {
-      console.error('[RecycleBin] Error writing store:', err);
-    }
+  private _mapRow(row: any): IBinItem {
+    const extraData = row?.data && typeof row.data === 'object' ? row.data : {};
+    return {
+      _id: row._id,
+      entityType: row.entityType,
+      entityId: row.entityId,
+      name: row.name || 'Unnamed Item',
+      email: row.email || undefined,
+      secondaryInfo: row.secondaryInfo || '',
+      itemData: row.itemData || {},
+      associatedData: row.associatedData || {},
+      deletedAt: row.deletedAt || row.createdAt,
+      deletedBy: row.deletedBy && Object.keys(row.deletedBy).length > 0 ? row.deletedBy : undefined,
+      emailStatus: row.emailStatus || undefined,
+      status: row.status || 'in_bin',
+      restoredAt: row.restoredAt || extraData.restoredAt || undefined,
+    };
   }
 
   async addToBin(params: {
@@ -104,53 +103,56 @@ class RecycleBinModel {
     deletedBy?: any;
     emailStatus?: 'held' | 'released' | 'restored';
   }): Promise<IBinItem> {
-    const records = this._readLocal();
     const cleanItemData = { ...(params.itemData || {}) };
     delete cleanItemData.data;
+
+    const now = new Date().toISOString();
+    const email = params.email ? String(params.email).trim().toLowerCase() : undefined;
+    const deletedBy = params.deletedBy
+      ? {
+          _id: params.deletedBy._id || params.deletedBy.id,
+          name: params.deletedBy.name,
+          email: params.deletedBy.email,
+          role: params.deletedBy.role,
+        }
+      : undefined;
+    const emailStatus = email ? params.emailStatus || 'held' : undefined;
 
     const newItem: IBinItem = {
       _id: crypto.randomUUID(),
       entityType: params.entityType,
       entityId: String(params.entityId),
       name: params.name || 'Unnamed Item',
-      email: params.email ? String(params.email).trim().toLowerCase() : undefined,
+      email,
       secondaryInfo: params.secondaryInfo || '',
       itemData: cleanItemData,
       associatedData: params.associatedData || {},
-      deletedAt: new Date().toISOString(),
-      deletedBy: params.deletedBy
-        ? {
-            _id: params.deletedBy._id || params.deletedBy.id,
-            name: params.deletedBy.name,
-            email: params.deletedBy.email,
-            role: params.deletedBy.role,
-          }
-        : undefined,
-      emailStatus: params.email ? (params.emailStatus || 'held') : undefined,
+      deletedAt: now,
+      deletedBy,
+      emailStatus,
       status: 'in_bin',
     };
 
-    records.unshift(newItem);
-    this._writeLocal(records);
+    const { error } = await getSupabase().from('recycle_bin').insert({
+      _id: newItem._id,
+      entityType: newItem.entityType,
+      entityId: newItem.entityId,
+      name: newItem.name,
+      email: email || null,
+      secondaryInfo: newItem.secondaryInfo || '',
+      emailStatus: emailStatus || null,
+      status: newItem.status,
+      deletedAt: newItem.deletedAt,
+      deletedBy: deletedBy || {},
+      itemData: newItem.itemData,
+      associatedData: newItem.associatedData || {},
+      createdAt: now,
+      updatedAt: now,
+      data: {},
+    });
 
-    // Also attempt write to Supabase if table exists
-    try {
-      await getSupabase().from('recycle_bin').insert({
-        _id: newItem._id,
-        entityType: newItem.entityType,
-        entityId: newItem.entityId,
-        name: newItem.name,
-        email: newItem.email,
-        secondaryInfo: newItem.secondaryInfo,
-        emailStatus: newItem.emailStatus,
-        status: newItem.status,
-        deletedAt: newItem.deletedAt,
-        deletedBy: newItem.deletedBy,
-        itemData: newItem.itemData,
-        associatedData: newItem.associatedData,
-      });
-    } catch {
-      // PostgREST fallback handled silently
+    if (error) {
+      throwRecycleBinError(error);
     }
 
     return newItem;
@@ -162,20 +164,38 @@ class RecycleBinModel {
     emailOnly?: boolean;
     status?: 'in_bin' | 'restored' | 'all';
   }): Promise<IBinItem[]> {
-    let items = this._readLocal();
-
     const targetStatus = options?.status || 'in_bin';
-    if (targetStatus !== 'all') {
-      items = items.filter((i) => i.status === targetStatus);
+    const pageSize = 1000;
+    const MAX_PAGES = 20;
+    const rawRows: any[] = [];
+
+    for (let page = 0; page < MAX_PAGES; page++) {
+      let q = getSupabase()
+        .from('recycle_bin')
+        .select('*')
+        .order('deletedAt', { ascending: false });
+
+      if (targetStatus !== 'all') {
+        q = q.eq('status', targetStatus);
+      }
+      if (options?.entityType && options.entityType !== 'all') {
+        q = q.eq('entityType', options.entityType);
+      }
+      if (options?.emailOnly) {
+        q = q.not('email', 'is', null);
+      }
+
+      const offset = page * pageSize;
+      const { data, error } = await q.range(offset, offset + pageSize - 1);
+      if (error) {
+        throwRecycleBinError(error);
+      }
+      if (!data || data.length === 0) break;
+      rawRows.push(...data);
+      if (data.length < pageSize) break;
     }
 
-    if (options?.entityType && options.entityType !== 'all') {
-      items = items.filter((i) => i.entityType === options.entityType);
-    }
-
-    if (options?.emailOnly) {
-      items = items.filter((i) => Boolean(i.email));
-    }
+    let items = rawRows.map((row) => this._mapRow(row));
 
     if (options?.search && options.search.trim() !== '') {
       const q = options.search.trim().toLowerCase();
@@ -192,13 +212,31 @@ class RecycleBinModel {
   }
 
   async getById(id: string): Promise<IBinItem | null> {
-    const items = this._readLocal();
-    return items.find((i) => i._id === id) || null;
+    const { data, error } = await getSupabase()
+      .from('recycle_bin')
+      .select('*')
+      .eq('_id', id)
+      .maybeSingle();
+
+    if (error) {
+      throwRecycleBinError(error);
+    }
+    return data ? this._mapRow(data) : null;
   }
 
   async getDeletedEmails(): Promise<any[]> {
-    const items = this._readLocal();
-    const emailItems = items.filter((i) => Boolean(i.email) && i.status === 'in_bin');
+    const { data, error } = await getSupabase()
+      .from('recycle_bin')
+      .select('_id, entityId, entityType, name, email, secondaryInfo, deletedAt, deletedBy, emailStatus, status, createdAt')
+      .eq('status', 'in_bin')
+      .not('email', 'is', null)
+      .order('deletedAt', { ascending: false });
+
+    if (error) {
+      throwRecycleBinError(error);
+    }
+
+    const emailItems = (data || []).map((row) => this._mapRow(row)).filter((i) => Boolean(i.email));
 
     const targetEmails = Array.from(
       new Set(emailItems.map((i) => (i.email || '').trim().toLowerCase()).filter(Boolean))
@@ -271,13 +309,11 @@ class RecycleBinModel {
   }
 
   async releaseEmail(binId: string): Promise<{ success: boolean; message: string; email: string }> {
-    const items = this._readLocal();
-    const itemIndex = items.findIndex((i) => i._id === binId);
-    if (itemIndex === -1) {
+    const item = await this.getById(binId);
+    if (!item) {
       throw new Error('Item not found in bin');
     }
 
-    const item = items[itemIndex];
     if (!item.email) {
       throw new Error('This item has no associated email address');
     }
@@ -289,7 +325,6 @@ class RecycleBinModel {
     try {
       const lingeringUser = await User.findOne({ email });
       if (lingeringUser) {
-        // If it's this user or linked teacher, release its email
         const isMatched =
           lingeringUser._id === item.entityId ||
           (item.associatedData?.user && lingeringUser._id === item.associatedData.user._id) ||
@@ -306,9 +341,17 @@ class RecycleBinModel {
       console.warn('[RecycleBin] Error freeing lingering user email:', err?.message);
     }
 
-    item.emailStatus = 'released';
-    items[itemIndex] = item;
-    this._writeLocal(items);
+    const { error } = await getSupabase()
+      .from('recycle_bin')
+      .update({
+        emailStatus: 'released',
+        updatedAt: new Date().toISOString(),
+      })
+      .eq('_id', binId);
+
+    if (error) {
+      throwRecycleBinError(error);
+    }
 
     return {
       success: true,
@@ -321,13 +364,20 @@ class RecycleBinModel {
     binId: string,
     options?: { newEmail?: string }
   ): Promise<{ success: boolean; message: string; restoredEntity: any }> {
-    const items = this._readLocal();
-    const itemIndex = items.findIndex((i) => i._id === binId);
-    if (itemIndex === -1) {
+    const { data: rawRow, error: fetchError } = await getSupabase()
+      .from('recycle_bin')
+      .select('*')
+      .eq('_id', binId)
+      .maybeSingle();
+
+    if (fetchError) {
+      throwRecycleBinError(fetchError);
+    }
+    if (!rawRow) {
       throw new Error('Item not found in bin');
     }
 
-    const item = items[itemIndex];
+    const item = this._mapRow(rawRow);
     if (item.status === 'restored') {
       throw new Error('This item has already been restored');
     }
@@ -346,7 +396,6 @@ class RecycleBinModel {
         delete studentPayload.createdAt;
         delete studentPayload.updatedAt;
 
-        // Restore into students table
         const restored = await Student.create(studentPayload);
         if (restored.batch) {
           try {
@@ -361,7 +410,6 @@ class RecycleBinModel {
       }
 
       case 'teacher': {
-        // Restore login User if available
         let userId = item.associatedData?.user?._id;
         const userEmail = targetEmail || item.associatedData?.user?.email || item.email;
 
@@ -376,11 +424,9 @@ class RecycleBinModel {
           }
 
           if (existingUser) {
-            // Update role back to Teacher
             await User.update(existingUser._id!, { role: 'Teacher', name: item.name });
             userId = existingUser._id;
           } else {
-            // Recreate User with original password
             const userData = item.associatedData?.user || {};
             const createdUser = await User.create({
               _id: userData._id || crypto.randomUUID(),
@@ -415,18 +461,19 @@ class RecycleBinModel {
 
         const restored = await Batch.create(batchPayload);
 
-        // Restore any auto-generated schedules tied to this batch
-        if (item.associatedData?.schedules && Array.isArray(item.associatedData.schedules)) {
-          for (const sched of item.associatedData.schedules) {
-            try {
-              const schedPayload = { ...sched };
-              delete schedPayload.createdAt;
-              delete schedPayload.updatedAt;
-              schedPayload.batch = restored._id;
-              await Schedule.create(schedPayload);
-            } catch {
-              // ignore duplicate schedule issues
-            }
+        // Restore any auto-generated schedules tied to this batch in a single batch insert
+        if (Array.isArray(item.associatedData?.schedules) && item.associatedData!.schedules.length > 0) {
+          const schedulePayloads = item.associatedData!.schedules.map((sched: any) => {
+            const schedPayload = { ...sched };
+            delete schedPayload.createdAt;
+            delete schedPayload.updatedAt;
+            schedPayload.batch = restored._id;
+            return schedPayload;
+          });
+          try {
+            await Schedule.insertMany(schedulePayloads);
+          } catch {
+            // ignore duplicate schedule issues
           }
         }
 
@@ -535,12 +582,31 @@ class RecycleBinModel {
         throw new Error(`Unsupported entity type: ${item.entityType}`);
     }
 
-    // Mark bin item as restored
-    item.status = 'restored';
-    item.restoredAt = new Date().toISOString();
-    if (item.email) item.emailStatus = 'restored';
-    items[itemIndex] = item;
-    this._writeLocal(items);
+    const restoredAt = new Date().toISOString();
+    const baseUpdate: Record<string, any> = {
+      status: 'restored',
+      updatedAt: restoredAt,
+      data: { ...(rawRow.data && typeof rawRow.data === 'object' ? rawRow.data : {}), restoredAt },
+    };
+    if (item.email) {
+      baseUpdate.emailStatus = 'restored';
+    }
+
+    let { error: updateError } = await getSupabase()
+      .from('recycle_bin')
+      .update({ ...baseUpdate, restoredAt })
+      .eq('_id', binId);
+
+    if (updateError && (updateError.code === 'PGRST204' || updateError.message?.includes('restoredAt'))) {
+      ({ error: updateError } = await getSupabase()
+        .from('recycle_bin')
+        .update(baseUpdate)
+        .eq('_id', binId));
+    }
+
+    if (updateError) {
+      throwRecycleBinError(updateError);
+    }
 
     return {
       success: true,
@@ -550,13 +616,10 @@ class RecycleBinModel {
   }
 
   async deletePermanently(binId: string): Promise<{ success: boolean; message: string }> {
-    const items = this._readLocal();
-    const itemIndex = items.findIndex((i) => i._id === binId);
-    if (itemIndex === -1) {
+    const item = await this.getById(binId);
+    if (!item) {
       throw new Error('Item not found in bin');
     }
-
-    const item = items[itemIndex];
 
     // If an inactive user was held, permanently delete from users table
     if (item.email && (item.entityType === 'teacher' || item.entityType === 'subAdmin' || item.entityType === 'salesPerson')) {
@@ -570,14 +633,9 @@ class RecycleBinModel {
       }
     }
 
-    items.splice(itemIndex, 1);
-    this._writeLocal(items);
-
-    // Also attempt delete from Supabase if table exists
-    try {
-      await getSupabase().from('recycle_bin').delete().eq('_id', binId);
-    } catch {
-      // ignore
+    const { error } = await getSupabase().from('recycle_bin').delete().eq('_id', binId);
+    if (error) {
+      throwRecycleBinError(error);
     }
 
     return {
@@ -587,20 +645,19 @@ class RecycleBinModel {
   }
 
   async emptyBin(entityType?: string): Promise<{ success: boolean; message: string; deletedCount: number }> {
-    const items = this._readLocal();
-    let remaining: IBinItem[] = [];
-    let deletedCount = 0;
-
+    let q = getSupabase().from('recycle_bin').delete({ count: 'exact' });
     if (entityType && entityType !== 'all') {
-      remaining = items.filter((i) => i.entityType !== entityType);
-      deletedCount = items.length - remaining.length;
+      q = q.eq('entityType', entityType);
     } else {
-      deletedCount = items.length;
-      remaining = [];
+      q = q.neq('_id', '');
     }
 
-    this._writeLocal(remaining);
+    const { count, error } = await q;
+    if (error) {
+      throwRecycleBinError(error);
+    }
 
+    const deletedCount = count || 0;
     return {
       success: true,
       message: `Recycle Bin emptied successfully. ${deletedCount} item(s) permanently deleted.`,
@@ -611,11 +668,27 @@ class RecycleBinModel {
   async checkEmailInBin(email: string): Promise<IBinItem | null> {
     if (!email) return null;
     const cleanEmail = email.trim().toLowerCase();
-    const items = this._readLocal();
-    const match = items.find(
-      (i) => i.status === 'in_bin' && i.email && i.email.toLowerCase() === cleanEmail && i.emailStatus !== 'released'
-    );
-    return match || null;
+
+    const { data, error } = await getSupabase()
+      .from('recycle_bin')
+      .select('*')
+      .eq('status', 'in_bin')
+      .ilike('email', cleanEmail)
+      .or('emailStatus.is.null,emailStatus.neq.released')
+      .limit(1);
+
+    if (error) {
+      if (isMissingTableError(error)) {
+        if (!this.missingTableWarned) {
+          this.missingTableWarned = true;
+          console.warn(`[RecycleBin] ${MISSING_TABLE_MESSAGE}`);
+        }
+        return null;
+      }
+      throw error;
+    }
+
+    return data && data.length > 0 ? this._mapRow(data[0]) : null;
   }
 }
 

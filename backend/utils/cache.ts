@@ -194,8 +194,20 @@ class LruTtlCache {
       }
     }
 
-    // Rough size estimate: key length * 2 bytes + object base overhead (128 bytes)
-    const sizeEstimate = (key.length * 2) + 128;
+    // Approximate entry memory size safely (bounded JSON length check for string/array/object payloads)
+    let valueBytes = 128;
+    try {
+      if (typeof data === 'string') {
+        valueBytes = data.length * 2;
+      } else if (Array.isArray(data)) {
+        valueBytes = data.length * 192;
+      } else if (data && typeof data === 'object') {
+        valueBytes = Object.keys(data).length * 96 + 128;
+      }
+    } catch {
+      valueBytes = 256;
+    }
+    const sizeEstimate = (key.length * 2) + valueBytes;
 
     this.store.set(key, {
       data,
@@ -210,7 +222,7 @@ class LruTtlCache {
 
   clearPattern(prefix: string): number {
     let count = 0;
-    for (const key of Array.from(this.store.keys())) {
+    for (const key of this.store.keys()) {
       if (key.startsWith(prefix)) {
         if (this.store.delete(key)) {
           count++;
@@ -550,4 +562,52 @@ export function getSystemMemoryMetrics(): SystemMemoryMetrics {
     l2DiskCache: getDiskCacheStats(),
     config: serverCache.getConfig(),
   };
+}
+
+export interface CleanupHistoryRecord {
+  id: string;
+  timestamp: string;
+  action: string;
+  detail: string;
+  status: 'success' | 'warning' | 'info';
+  kind: 'audit' | 'cleanup' | 'config';
+}
+
+const HISTORY_FILE = path.join(CACHE_DIR, 'cleanup-history.json');
+const MAX_HISTORY_ITEMS = 100;
+
+export function getCleanupHistory(): CleanupHistoryRecord[] {
+  try {
+    if (!fs.existsSync(HISTORY_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function appendCleanupHistory(entry: Omit<CleanupHistoryRecord, 'id' | 'timestamp'>): CleanupHistoryRecord {
+  const record: CleanupHistoryRecord = {
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    timestamp: new Date().toISOString(),
+    ...entry,
+  };
+  try {
+    const existing = getCleanupHistory();
+    const next = [record, ...existing].slice(0, MAX_HISTORY_ITEMS);
+    fs.writeFileSync(HISTORY_FILE, JSON.stringify(next, null, 2), 'utf8');
+  } catch {
+    // Non-fatal
+  }
+  return record;
+}
+
+export function clearCleanupHistory(): void {
+  try {
+    if (fs.existsSync(HISTORY_FILE)) {
+      fs.writeFileSync(HISTORY_FILE, '[]', 'utf8');
+    }
+  } catch {
+    // Non-fatal
+  }
 }

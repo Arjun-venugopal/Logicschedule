@@ -184,6 +184,7 @@ CREATE TABLE IF NOT EXISTS public.recycle_bin (
   "emailStatus" TEXT DEFAULT 'held',
   status TEXT DEFAULT 'in_bin',
   "deletedAt" TIMESTAMPTZ DEFAULT NOW(),
+  "restoredAt" TIMESTAMPTZ,
   "deletedBy" JSONB DEFAULT '{}'::jsonb,
   "itemData" JSONB DEFAULT '{}'::jsonb,
   "associatedData" JSONB DEFAULT '{}'::jsonb,
@@ -195,6 +196,7 @@ CREATE TABLE IF NOT EXISTS public.recycle_bin (
 CREATE INDEX IF NOT EXISTS idx_recycle_bin_type ON public.recycle_bin("entityType");
 CREATE INDEX IF NOT EXISTS idx_recycle_bin_status ON public.recycle_bin(status);
 CREATE INDEX IF NOT EXISTS idx_recycle_bin_email ON public.recycle_bin(email);
+CREATE INDEX IF NOT EXISTS idx_recycle_bin_deleted_at ON public.recycle_bin("deletedAt" DESC);
 
 -- ==============================================================================
 -- Security: Disable RLS for backend service-role access or configure policies

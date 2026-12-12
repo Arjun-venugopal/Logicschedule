@@ -1,10 +1,3 @@
-import { clsx, type ClassValue } from "clsx";
-import { twMerge } from "tailwind-merge";
-
-export function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs));
-}
-
 /**
  * Safely format a 24-hour time string ("HH:mm") into 12-hour AM/PM format ("h:mm A").
  * Consolidated across Batches, Demo Sessions, and Teacher timing modals.

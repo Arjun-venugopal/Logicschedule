@@ -5,8 +5,11 @@
  */
 import Schedule from '../models/Schedule';
 import DemoSession from '../models/DemoSession';
+import { getKolkataNow, formatDateToYYYYMMDD } from './dateTime';
 
-export interface TimeSlot {
+export { getKolkataNow, formatDateToYYYYMMDD };
+
+interface TimeSlot {
   _id?: string;
   startTime: string;
   endTime: string;
@@ -18,7 +21,7 @@ export interface TimeSlot {
  * Converts "HH:mm" or "H:mm" to total minutes from midnight (0..1439).
  * Returns -1 if invalid.
  */
-export function timeToMinutes(timeStr: string | undefined | null): number {
+function timeToMinutes(timeStr: string | undefined | null): number {
   if (!timeStr || typeof timeStr !== 'string') return -1;
   const parts = timeStr.trim().split(':');
   if (parts.length < 2) return -1;
@@ -70,7 +73,7 @@ export function checkIntervalConflict(
 /**
  * Finds and returns the first conflicting TimeSlot, or null if no conflict exists.
  */
-export function findConflictingSlot(
+function findConflictingSlot(
   existingSlots: TimeSlot[],
   newSlot: { startTime: string; endTime: string; excludeId?: string }
 ): TimeSlot | null {
@@ -175,80 +178,5 @@ export async function checkTeacherConflict(params: {
   }
 
   return { hasConflict: false };
-}
-
-/**
- * Groups schedules by teacher ID and date key for O(1) indexed lookup.
- */
-export function indexSchedulesByTeacherAndDate(schedules: any[]): Map<string, any[]> {
-  const map = new Map<string, any[]>();
-  for (const s of schedules) {
-    if (!s.teacher || !s.date) continue;
-    const tId = s.teacher._id ? s.teacher._id.toString() : s.teacher.toString();
-    const dateKey = typeof s.date === 'string' ? s.date.split('T')[0] : (s.date instanceof Date ? s.date.toISOString().split('T')[0] : String(s.date).split('T')[0]);
-    const key = `${tId}:${dateKey}`;
-
-    let list = map.get(key);
-    if (!list) {
-      list = [];
-      map.set(key, list);
-    }
-    list.push(s);
-  }
-  return map;
-}
-
-export function getKolkataNow(): { todayStr: string; currentTotalMinutes: number; now: Date } {
-  const now = new Date();
-  const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Kolkata',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  });
-  const parts = formatter.formatToParts(now);
-  let year = '', month = '', day = '', hour = '0', minute = '0';
-  for (const part of parts) {
-    if (part.type === 'year') year = part.value;
-    else if (part.type === 'month') month = part.value;
-    else if (part.type === 'day') day = part.value;
-    else if (part.type === 'hour') hour = part.value;
-    else if (part.type === 'minute') minute = part.value;
-  }
-  const h = Number(hour) % 24;
-  const m = Number(minute);
-  return {
-    todayStr: `${year}-${month}-${day}`,
-    currentTotalMinutes: h * 60 + m,
-    now
-  };
-}
-
-export function formatDateToYYYYMMDD(dateVal: Date | string): string {
-  if (!dateVal) return getKolkataNow().todayStr;
-  if (typeof dateVal === 'string') {
-    return dateVal.split('T')[0];
-  }
-  if (dateVal instanceof Date) {
-    if (isNaN(dateVal.getTime())) return '';
-    // If it's a UTC midnight date (or default normalized date), format UTC parts
-    if (dateVal.getUTCHours() === 0 && dateVal.getUTCMinutes() === 0 && dateVal.getUTCSeconds() === 0) {
-      const y = dateVal.getUTCFullYear();
-      const m = String(dateVal.getUTCMonth() + 1).padStart(2, '0');
-      const d = String(dateVal.getUTCDate()).padStart(2, '0');
-      return `${y}-${m}-${d}`;
-    }
-    const formatter = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Kolkata',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit'
-    });
-    return formatter.format(dateVal);
-  }
-  return '';
 }
 

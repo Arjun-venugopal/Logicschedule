@@ -6,8 +6,9 @@ import Student from '../models/Student';
 import Batch from '../models/Batch';
 import Payment from '../models/Payment';
 import RecycleBin from '../models/RecycleBin';
-import { findExistingStudent, syncStudentBatchSchedules } from './studentController';
-import { checkTeacherConflict, getKolkataNow, formatDateToYYYYMMDD } from '../utils/scheduleHelper';
+import { findExistingStudent, syncStudentBatchSchedules } from '../services/studentSyncService';
+import { checkTeacherConflict } from '../utils/scheduleHelper';
+import { escapeRegex, formatDateToYYYYMMDD, getKolkataNow } from '../utils/dateTime';
 import { serverCache, deleteDiskCache } from '../utils/cache';
 import {
   syncDemoReminderNotifications,
@@ -41,7 +42,7 @@ export const getDemoSessions = async (req: any, res: Response): Promise<void> =>
       }
     } else if (isSales) {
       // If logged in user is a Sales Person, fetch their demo sessions (case-insensitive) or unassigned ones
-      const escapedName = req.user.name ? req.user.name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
+      const escapedName = req.user.name ? escapeRegex(req.user.name.trim()) : '';
       query = {
         $or: [
           { createdBy: req.user._id.toString() },
@@ -191,14 +192,14 @@ export const getDemoSessions = async (req: any, res: Response): Promise<void> =>
 };
 
 // Helper to normalize phone numbers (strip non-digits, compare last 10 digits)
-export function normalizePhone(phone: any): string {
+function normalizePhone(phone: any): string {
   if (!phone) return '';
   const digits = String(phone).replace(/\D/g, '');
   return digits.length >= 10 ? digits.slice(-10) : digits;
 }
 
 // Helper to normalize strings for case-insensitive matching
-export function normalizeStr(str: any): string {
+function normalizeStr(str: any): string {
   return String(str || '').trim().toLowerCase();
 }
 
@@ -228,7 +229,9 @@ export const checkDuplicateDemoSession = async (req: any, res: Response): Promis
     }
 
     // Query ALL demo sessions across all sales persons and teachers
-    const allDemos = await DemoSession.find({}).populate('teacher', 'name email status availability');
+    const allDemos = await DemoSession.find({})
+      .select('_id studentName customerName phoneNumber studentEmail subject date startTime endTime status admissionConfirmed teacher salesExecutive')
+      .populate('teacher', 'name email status availability');
 
     const matchedDemos: any[] = [];
     const seenIds = new Set<string>();

@@ -8,25 +8,7 @@ import DemoSession from '../models/DemoSession';
 import Student from '../models/Student';
 import RecycleBin from '../models/RecycleBin';
 import { serverCache } from '../utils/cache';
-import { getKolkataNow, formatDateToYYYYMMDD } from '../utils/scheduleHelper';
-
-export { getKolkataNow, formatDateToYYYYMMDD };
-
-
-export function getTeacherStatusForDate(teacher: any, dateVal: Date | string): { status: string; reason?: string } {
-  const dateStr = formatDateToYYYYMMDD(dateVal);
-  if (teacher?.dutyStatusSchedule && Array.isArray(teacher.dutyStatusSchedule)) {
-    const activeEntry = teacher.dutyStatusSchedule.find((item: any) => {
-      const start = formatDateToYYYYMMDD(item.startDate);
-      const end = formatDateToYYYYMMDD(item.endDate || item.startDate);
-      return dateStr >= start && dateStr <= end;
-    });
-    if (activeEntry) {
-      return { status: activeEntry.status, reason: activeEntry.reason };
-    }
-  }
-  return { status: teacher.status || 'Available' };
-}
+import { getKolkataNow, getTeacherStatusForDate } from '../utils/dateTime';
 
 // @desc    Get all teachers
 // @route   GET /teachers

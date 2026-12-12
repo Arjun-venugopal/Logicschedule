@@ -6,7 +6,7 @@ import DemoSession from '../models/DemoSession';
 import Teacher from '../models/Teacher';
 import User, { IUser } from '../models/User';
 import { serverCache } from './cache';
-import { formatDateToYYYYMMDD } from './scheduleHelper';
+import { formatDateToYYYYMMDD } from './dateTime';
 
 export type ReminderStatus = 'Pending' | 'Sent' | 'Failed' | 'Cancelled';
 
@@ -86,9 +86,6 @@ const REQUIRED_REMINDER_MESSAGE = 'You have an upcoming demo session in one hour
 let vapidConfiguredKeyPair = '';
 let schedulerSweepInterval: NodeJS.Timeout | null = null;
 let socketBroadcaster: ((userId: string, event: string, payload: any) => void) | null = null;
-let pushSenderOverride:
-  | ((sub: webpush.PushSubscription, payload: string, opts?: webpush.RequestOptions) => Promise<any>)
-  | null = null;
 let sweepInFlight = false;
 
 const activeTimers = new Map<string, NodeJS.Timeout>();
@@ -117,17 +114,6 @@ async function withDemoLock<T>(demoId: string, task: () => Promise<T>): Promise<
       demoUpdateLocks.delete(demoId);
     }
   }
-}
-
-/**
- * Overrides the Web Push transport function (used by automated tests to assert delivery without network calls).
- */
-export function setPushSender(
-  sender:
-    | ((sub: webpush.PushSubscription, payload: string, opts?: webpush.RequestOptions) => Promise<any>)
-    | null
-): void {
-  pushSenderOverride = sender;
 }
 
 /**
@@ -569,8 +555,7 @@ export async function sendWebPushToUser(
       }
 
       try {
-        const sendFn = pushSenderOverride || ((s: webpush.PushSubscription, p: string, o?: webpush.RequestOptions) => webpush.sendNotification(s, p, o));
-        await sendFn(
+        await webpush.sendNotification(
           {
             endpoint: sub.endpoint,
             expirationTime: sub.expirationTime ?? undefined,

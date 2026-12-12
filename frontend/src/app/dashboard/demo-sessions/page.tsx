@@ -547,10 +547,6 @@ export default function DemoSessionsPage() {
     }
   };
 
-  const formatTimeAMPM = (timeStr: string) => {
-    return formatTime12h(timeStr);
-  };
-
   const isAdmissionConfirmedYes = (status?: string) => {
     const normalized = (status || "").trim().toLowerCase();
     return normalized === "yes" || normalized === "won";
@@ -1718,7 +1714,7 @@ export default function DemoSessionsPage() {
                         <div className="flex items-center gap-2">
                           <Clock className="w-3.5 h-3.5 text-neutral-500" />
                           <span>
-                            {formatTimeAMPM(session.startTime)} – {formatTimeAMPM(session.endTime)}
+                            {formatTime12h(session.startTime)} – {formatTime12h(session.endTime)}
                           </span>
                         </div>
                         <div className="flex items-center gap-2">
@@ -1885,7 +1881,7 @@ export default function DemoSessionsPage() {
                       <td className="px-4 py-3">{session.place || "-"}</td>
                       <td className="px-4 py-3">{session.age || "-"}</td>
                       <td className="px-4 py-3">{formatDateSafe(session.date, "dd MMM yyyy")}</td>
-                      <td className="px-4 py-3">{formatTimeAMPM(session.startTime)} - {formatTimeAMPM(session.endTime)}</td>
+                      <td className="px-4 py-3">{formatTime12h(session.startTime)} - {formatTime12h(session.endTime)}</td>
                       <td className="px-4 py-3">{session.teacher?.name || "-"}</td>
                       <td className="px-4 py-3">{session.subject || (session.status === "Cancelled" && <span className="px-2 py-0.5 rounded-md text-[10px] font-bold border bg-red-500/10 text-red-400 border-red-500/20">Cancelled</span>) || "-"}</td>
                       <td className="px-4 py-3">
@@ -2203,7 +2199,7 @@ export default function DemoSessionsPage() {
                                 {format(new Date(slot.date), "dd MMM yyyy")}
                               </p>
                               <p className="text-sm font-bold text-white mt-0.5">
-                                {formatTimeAMPM(slot.startTime)} - {formatTimeAMPM(slot.endTime)}
+                                {formatTime12h(slot.startTime)} - {formatTime12h(slot.endTime)}
                               </p>
                             </div>
                             <span className={`text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 ${slot.isBooked ? "bg-red-500/20 text-red-400" : "bg-emerald-500/20 text-emerald-400"
@@ -3005,7 +3001,7 @@ export default function DemoSessionsPage() {
                           <span className="text-neutral-500">Date:</span> <span className="text-neutral-200 font-medium">{formatDateSafe(match.date, "dd MMM yyyy")}</span>
                         </div>
                         <div>
-                          <span className="text-neutral-500">Time:</span> <span className="text-neutral-200 font-medium">{formatTimeAMPM(match.startTime)} - {formatTimeAMPM(match.endTime)}</span>
+                          <span className="text-neutral-500">Time:</span> <span className="text-neutral-200 font-medium">{formatTime12h(match.startTime)} - {formatTime12h(match.endTime)}</span>
                         </div>
                         <div>
                           <span className="text-neutral-500">Salesperson:</span> <span className="text-neutral-200 font-medium">{match.salesExecutive || "-"}</span>
@@ -3203,7 +3199,7 @@ export default function DemoSessionsPage() {
                     </div>
                     <div>
                       <p className="text-[10px] text-neutral-500 uppercase font-semibold">Time</p>
-                      <p className="text-sm text-white font-medium mt-1">{formatTimeAMPM(viewingSession.startTime)} - {formatTimeAMPM(viewingSession.endTime)}</p>
+                      <p className="text-sm text-white font-medium mt-1">{formatTime12h(viewingSession.startTime)} - {formatTime12h(viewingSession.endTime)}</p>
                     </div>
                     <div className="col-span-2 md:col-span-1">
                       <p className="text-[10px] text-neutral-500 uppercase font-semibold">Meeting Link</p>
@@ -3293,7 +3289,7 @@ export default function DemoSessionsPage() {
                             <div>
                               <span className="text-neutral-500">Previous Time:</span>{" "}
                               <span className="text-neutral-200 font-medium">
-                                {formatTimeAMPM(h.startTime || h.previousStartTime)} - {formatTimeAMPM(h.endTime || h.previousEndTime)}
+                                {formatTime12h(h.startTime || h.previousStartTime)} - {formatTime12h(h.endTime || h.previousEndTime)}
                               </span>
                             </div>
                             <div>

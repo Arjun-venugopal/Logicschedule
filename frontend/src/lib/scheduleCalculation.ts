@@ -1,10 +1,5 @@
 import { formatTime12h, computeEndTime } from "./utils";
 
-export interface SlotTiming {
-  startTime: string;
-  endTime: string;
-}
-
 export interface SchedulePreviewItem {
   classNumber: number;
   dateStr: string; // YYYY-MM-DD
@@ -19,7 +14,7 @@ export interface SchedulePreviewItem {
   isPast: boolean;
 }
 
-export interface ClassProgressCalculation {
+interface ClassProgressCalculation {
   scenario: "none" | "past" | "today" | "future";
   isManualCompletedRequired: boolean;
   todayStr: string;
@@ -79,7 +74,7 @@ export function getKolkataNowDetails(): {
 /**
  * Parse "HH:mm" into total minutes from midnight (0..1439).
  */
-export function parseTimeToMinutes(timeStr?: string): number {
+function parseTimeToMinutes(timeStr?: string): number {
   if (!timeStr) return 0;
   const [hStr, mStr] = timeStr.split(":");
   const h = parseInt(hStr, 10);

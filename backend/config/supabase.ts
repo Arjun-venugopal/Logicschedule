@@ -59,7 +59,3 @@ export const connectSupabase = async (): Promise<boolean> => {
     return false;
   }
 };
-
-export const supabase = isSupabaseConfigured()
-  ? getSupabase()
-  : (null as unknown as SupabaseClient);

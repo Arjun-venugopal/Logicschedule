@@ -53,6 +53,10 @@ coverage/
 # TypeScript cache
 *.tsbuildinfo
 
+# Local sensitive runtime data stores (moved to Supabase)
+backend/data/paymentsStore.json
+backend/data/recycleBinStore.json
+
 # OS metadata
 .DS_Store
-Thumbs.db
+Thumbs.db

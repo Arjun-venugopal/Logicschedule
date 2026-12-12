@@ -4,9 +4,10 @@ import Batch from '../models/Batch';
 import Teacher from '../models/Teacher';
 import Student from '../models/Student';
 import RecycleBin from '../models/RecycleBin';
-import { checkTeacherConflict, getKolkataNow, formatDateToYYYYMMDD } from '../utils/scheduleHelper';
+import { checkTeacherConflict } from '../utils/scheduleHelper';
+import { getKolkataNow, formatDateToYYYYMMDD, normalizeDateOnlyToUtc, computeEndTime } from '../utils/dateTime';
 import { serverCache, saveDiskCache, readDiskCache, deleteDiskCache } from '../utils/cache';
-import { normalizeDateOnlyToUtc, computeEndTime, getSlotTimingForDay } from './batchController';
+import { getSlotTimingForDay } from '../services/batchScheduleService';
 import { resolveScheduleAttendance } from '../utils/attendanceHelper';
 
 // @desc    Get all schedules

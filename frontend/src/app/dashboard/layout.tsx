@@ -46,7 +46,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     router.push("/login");
   };
 
-  const { isTeacher, isAdmin, isSalesPerson, canRead: canAccess } = usePermissions();
+  const { isTeacher, isSalesPerson, canRead: canAccess } = usePermissions();
 
   const sessionSubItems = [
     {

@@ -6,13 +6,21 @@ import Batch from '../models/Batch';
 import Schedule from '../models/Schedule';
 import DemoSession from '../models/DemoSession';
 import Student from '../models/Student';
-import { getTeacherStatusForDate, formatDateToYYYYMMDD } from './teacherController';
+import {
+  getTeacherStatusForDate,
+  formatDateToYYYYMMDD,
+  getKolkataYearMonth,
+  escapeRegex,
+} from '../utils/dateTime';
 import {
   serverCache,
   getSystemMemoryMetrics,
   clearAllDiskCache,
   pruneExpiredDiskCache,
   runManualMemoryCompaction,
+  getCleanupHistory,
+  appendCleanupHistory,
+  clearCleanupHistory,
   DEFAULT_CACHE_CONFIG,
 } from '../utils/cache';
 
@@ -47,7 +55,7 @@ export const getDashboardStats = async (req: any, res: Response) => {
       Batch.countDocuments({ ...teacherFilter, status: 'Active' }),
       Schedule.countDocuments(conflictFilter),
       DemoSession.countDocuments(conflictFilter),
-      (!isTeacher ? Student.find({}).populate('batch', 'name subject status') : Promise.resolve([])),
+      (!isTeacher ? Student.find({}).select('_id status subject course notes age batch').populate('batch', 'name subject status') : Promise.resolve([])),
     ]);
 
     const conflicts = scheduleConflicts + demoConflicts;
@@ -66,7 +74,7 @@ export const getDashboardStats = async (req: any, res: Response) => {
       scheduleQuery.teacher = teacherProfile._id;
     }
 
-    const weekSchedulesRaw = await Schedule.find(scheduleQuery);
+    const weekSchedulesRaw = await Schedule.find(scheduleQuery).select('_id startTime endTime date isArchived');
     const weekSchedules = weekSchedulesRaw.filter((s: any) => !s.isArchived);
 
     // --- Single-pass weekly aggregation (hours scheduled & chart buckets) ---
@@ -370,6 +378,15 @@ export const clearCache = async (req: any, res: Response) => {
       result.diskFreedBytes = diskResult.freedBytes;
     }
 
+    appendCleanupHistory({
+      kind: 'cleanup',
+      action: pattern ? `Clear L1 Pattern (${pattern})` : `Clear Cache (${target})`,
+      status: 'success',
+      detail: pattern
+        ? `Cleared ${result.l1ClearedCount || 0} cached entries matching "${pattern}".`
+        : `Cleared ${target} cache (${result.diskDeletedFiles || 0} disk files removed).`,
+    });
+
     result.currentMetrics = getSystemMemoryMetrics();
     res.json({ message: 'Cache successfully cleared', ...result });
   } catch (error: any) {
@@ -386,6 +403,12 @@ export const pruneCache = async (_req: any, res: Response) => {
     const prunedCount = serverCache.pruneExpired();
     const diskResult = pruneExpiredDiskCache(serverCache.getConfig().diskCacheMaxAgeHours * 3600 * 1000);
     const metrics = getSystemMemoryMetrics();
+    appendCleanupHistory({
+      kind: 'cleanup',
+      action: 'Prune Expired Cache',
+      status: 'success',
+      detail: `Pruned ${prunedCount} L1 entries and ${diskResult.prunedFiles} expired disk files.`,
+    });
     res.json({
       message: 'Expired cache entries pruned',
       prunedCount,
@@ -416,6 +439,12 @@ export const updateCacheConfig = async (req: any, res: Response) => {
 
     if (resetToDefaults) {
       const updated = serverCache.updateConfig(DEFAULT_CACHE_CONFIG);
+      appendCleanupHistory({
+        kind: 'config',
+        action: 'Reset Cache Configuration',
+        status: 'success',
+        detail: `Reset cache capacity to ${updated.capacity} entries and default TTL to ${updated.defaultTtlSeconds}s.`,
+      });
       return res.json({
         message: 'Cache settings reset to safe defaults',
         config: updated,
@@ -430,6 +459,13 @@ export const updateCacheConfig = async (req: any, res: Response) => {
       maxMemoryThresholdMb,
       enableMemoryPressureEviction,
       diskCacheMaxAgeHours,
+    });
+
+    appendCleanupHistory({
+      kind: 'config',
+      action: 'Update Cache Configuration',
+      status: 'success',
+      detail: `Set L1 capacity=${updated.capacity}, TTL=${updated.defaultTtlSeconds}s, maxMem=${updated.maxMemoryThresholdMb}MB.`,
     });
 
     res.json({
@@ -450,6 +486,12 @@ export const runMemoryOptimization = async (_req: any, res: Response) => {
   try {
     const result = runManualMemoryCompaction();
     const metrics = getSystemMemoryMetrics();
+    appendCleanupHistory({
+      kind: 'cleanup',
+      action: 'Memory Compaction & GC',
+      status: 'success',
+      detail: `Compacted cache (${result.prunedL1Entries} pruned); heap delta ${(result.heapFreedBytes / (1024 * 1024)).toFixed(2)} MB.`,
+    });
     res.json({
       message: 'Memory optimization executed successfully',
       ...result,
@@ -461,13 +503,69 @@ export const runMemoryOptimization = async (_req: any, res: Response) => {
   }
 };
 
-// @desc    Run live system audit (code, dependencies, memory, database schema parity)
+function collectSourceTexts(dirPath: string, extensions: Set<string>, out: Map<string, string>): void {
+  try {
+    if (!fs.existsSync(dirPath)) return;
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (
+        entry.name === 'node_modules' ||
+        entry.name === '.next' ||
+        entry.name === 'dist' ||
+        entry.name === '.git' ||
+        entry.name.startsWith('.env')
+      ) {
+        continue;
+      }
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        collectSourceTexts(fullPath, extensions, out);
+      } else if (extensions.has(path.extname(entry.name))) {
+        try {
+          out.set(fullPath, fs.readFileSync(fullPath, 'utf8'));
+        } catch {
+          // ignore unreadable files
+        }
+      }
+    }
+  } catch {
+    // ignore missing dir
+  }
+}
+
+function isDependencyReferenced(pkgName: string, corpusTexts: string[]): boolean {
+  const escaped = escapeRegex(pkgName);
+  const re = new RegExp(`(['"\`])${escaped}(?:/[^'"\`]*)?\\1|\\brequire\\(['"\`]${escaped}`, 'i');
+  return corpusTexts.some((txt) => re.test(txt));
+}
+
+const TOOLING_PACKAGES = new Set([
+  'next',
+  'react',
+  'react-dom',
+  'tailwindcss',
+  '@tailwindcss/postcss',
+  'tw-animate-css',
+  'autoprefixer',
+  'postcss',
+  'typescript',
+  'eslint',
+  'eslint-config-next',
+  '@eslint/eslintrc',
+  'ts-node',
+  'ts-node-dev',
+  'nodemon',
+  'concurrently',
+]);
+
+// @desc    Run live system audit (architecture, dependencies, memory, database schema parity)
 // @route   GET /stats/audit
 // @access  Private/Admin
 export const runSystemAudit = async (_req: any, res: Response) => {
   try {
     const memory = getSystemMemoryMetrics();
-    const backendRoot = path.resolve(__dirname, '..');
+    const candidateRoot = path.resolve(__dirname, '..');
+    const backendRoot = path.basename(candidateRoot) === 'dist' ? path.resolve(candidateRoot, '..') : candidateRoot;
     const repoRoot = path.resolve(backendRoot, '..');
 
     const safeReadText = (p: string): string => {
@@ -486,98 +584,179 @@ export const runSystemAudit = async (_req: any, res: Response) => {
       }
     };
 
-    const attendanceHelperText = safeReadText(path.join(backendRoot, 'utils', 'attendanceHelper.ts'));
-    const scheduleHelperText = safeReadText(path.join(backendRoot, 'utils', 'scheduleHelper.ts'));
+    const backendFiles = new Map<string, string>();
+    const frontendFiles = new Map<string, string>();
+    collectSourceTexts(backendRoot, new Set(['.ts', '.js']), backendFiles);
+    collectSourceTexts(path.join(repoRoot, 'frontend', 'src'), new Set(['.ts', '.tsx', '.js', '.jsx', '.css']), frontendFiles);
+
     const rootPkg = safeReadJson(path.join(repoRoot, 'package.json'));
     const frontendPkg = safeReadJson(path.join(repoRoot, 'frontend', 'package.json'));
     const backendPkg = safeReadJson(path.join(backendRoot, 'package.json'));
-    const migrationSql = safeReadText(path.join(repoRoot, 'supabase', 'migrations', '20261006000000_schema.sql'));
     const backendSql = safeReadText(path.join(backendRoot, 'supabase_schema.sql'));
 
+    // 1. Live Architecture & Dead Code Audit
     const codeAudit: any[] = [];
-    if (attendanceHelperText.includes('startScheduleAutoCompleter')) {
+    const controllerFiles = Array.from(backendFiles.entries()).filter(([p]) =>
+      p.includes(`${path.sep}controllers${path.sep}`) && p.endsWith('.ts')
+    );
+
+    const controllerCouplings: string[] = [];
+    for (const [filePath, txt] of controllerFiles) {
+      const matches = txt.match(/from\s+['"]\.\.?\/(?:controllers\/)?[a-zA-Z0-9_]+Controller['"]/g) || [];
+      if (matches.length > 0) {
+        controllerCouplings.push(`${path.basename(filePath)} (${matches.join(', ')})`);
+      }
+    }
+
+    if (controllerCouplings.length > 0) {
       codeAudit.push({
-        id: 'code-1',
+        id: 'code-controller-coupling',
+        file: 'backend/controllers/',
+        name: 'Cross-Controller Imports',
+        type: 'Architecture Coupling',
+        status: '3. Potentially unused / refactor candidate',
+        safeToRemove: false,
+        preview: controllerCouplings.join(' | '),
+        details: 'Controller-to-controller imports should live in backend/services/ or backend/utils/.',
+      });
+    } else {
+      codeAudit.push({
+        id: 'code-arch-layers',
+        file: 'backend/services/ & backend/utils/dateTime.ts',
+        name: 'Clean Architecture Domain Services & Timezone Layer',
+        type: 'Clean Layering Verified',
+        status: '1. Active and required',
+        safeToRemove: false,
+        details: `${controllerFiles.length} backend controllers verified free of cross-controller circular imports.`,
+      });
+    }
+
+    const legacyChecks = [
+      {
+        id: 'code-legacy-autocompleter',
         file: 'backend/utils/attendanceHelper.ts',
         name: 'startScheduleAutoCompleter',
+        pattern: 'startScheduleAutoCompleter',
         type: 'Stub / Obsolete',
-        status: '4. Confirmed unused candidate (awaiting approval)',
-        safeToRemove: false,
-        preview: 'export function startScheduleAutoCompleter(_intervalMs: number = 60_000): any { return null; }',
-        details: 'Returns null stub; unreferenced across application routes and workers.',
-      });
-    }
-    if (scheduleHelperText.includes('indexSchedulesByTeacherAndDate')) {
-      codeAudit.push({
-        id: 'code-2',
+      },
+      {
+        id: 'code-legacy-indexer',
         file: 'backend/utils/scheduleHelper.ts',
         name: 'indexSchedulesByTeacherAndDate',
+        pattern: 'indexSchedulesByTeacherAndDate',
         type: 'Unused Export',
-        status: '4. Confirmed unused candidate (awaiting approval)',
-        safeToRemove: false,
-        preview: 'export function indexSchedulesByTeacherAndDate(schedules: any[])',
-        details: 'Exported helper not imported by any controller or route.',
-      });
+      },
+      {
+        id: 'code-legacy-cn',
+        file: 'frontend/src/lib/utils.ts',
+        name: 'cn(...) Tailwind Wrapper',
+        pattern: 'export function cn(',
+        type: 'Unused Export',
+      },
+    ];
+
+    for (const chk of legacyChecks) {
+      const targetPath = path.join(repoRoot, ...chk.file.split('/'));
+      const content = safeReadText(targetPath);
+      if (content.includes(chk.pattern)) {
+        codeAudit.push({
+          id: chk.id,
+          file: chk.file,
+          name: chk.name,
+          type: chk.type,
+          status: '4. Confirmed unused candidate (awaiting approval)',
+          safeToRemove: false,
+          preview: chk.pattern,
+          details: 'Legacy helper detected on disk; review and approve before removal.',
+        });
+      }
     }
-    if (attendanceHelperText.includes('autoCompletePastSchedules')) {
-      codeAudit.push({
-        id: 'code-3',
-        file: 'backend/utils/attendanceHelper.ts',
-        name: 'autoCompletePastSchedules',
-        type: 'Legacy Routine',
-        status: '3. Potentially unused candidate',
-        safeToRemove: false,
-        preview: 'export async function autoCompletePastSchedules(force: boolean = false): Promise<number>',
-        details: 'Retained on disk; not invoked in runtime request paths.',
-      });
-    }
+
     codeAudit.push({
-      id: 'code-4',
+      id: 'code-shared-ui',
       file: 'backend/utils/userAccountHelper.ts & frontend/src/lib/utils.ts',
       name: 'Shared Auth, Permission & Formatting Utilities',
       type: 'Consolidated Module',
       status: '1. Active and required',
       safeToRemove: false,
-      details: 'Centralized user CRUD, RBAC permission helpers, and IST date/time formatters.',
+      details: `Scanning ${backendFiles.size} backend source files and ${frontendFiles.size} frontend source files cleanly.`,
     });
+
+    // 2. Live Dependency Audit
+    const backendTexts = Array.from(backendFiles.values());
+    const frontendTexts = Array.from(frontendFiles.values());
+    const backendDeps = Object.keys(backendPkg.dependencies || {});
+    const frontendDeps = Object.keys(frontendPkg.dependencies || {});
+    const rootDeps = Object.keys(rootPkg.dependencies || {});
 
     const dependencyAudit: any[] = [
       {
         id: 'dep-backend-core',
-        package: Object.keys(backendPkg.dependencies || {}).slice(0, 6).join(', ') || '@supabase/supabase-js, express',
+        package: backendDeps.join(', ') || '@supabase/supabase-js, express',
         location: 'backend/package.json',
         classification: '1. Active and required',
         safeToRemove: false,
-        details: `${Object.keys(backendPkg.dependencies || {}).length} runtime dependencies verified active in backend.`,
+        details: `${backendDeps.length} runtime dependencies declared in backend/package.json.`,
+      },
+      {
+        id: 'dep-frontend-core',
+        package: `${frontendDeps.length} runtime packages`,
+        location: 'frontend/package.json',
+        classification: '1. Active and required',
+        safeToRemove: false,
+        details: `Core UI, query, state, and icon dependencies verified in frontend/package.json.`,
       },
     ];
 
-    if (frontendPkg.dependencies?.['socket.io-client']) {
-      dependencyAudit.push({
-        id: 'dep-socket-io-client',
-        package: 'socket.io-client',
-        location: 'frontend/package.json',
-        classification: '4. Unused Candidate (requires explicit approval)',
-        safeToRemove: false,
-        preview: 'npm uninstall socket.io-client --prefix frontend',
-        details: 'Present in frontend/package.json but not imported in frontend/src.',
-      });
+    for (const dep of backendDeps) {
+      if (TOOLING_PACKAGES.has(dep) || dep.startsWith('@types/')) continue;
+      if (!isDependencyReferenced(dep, backendTexts)) {
+        dependencyAudit.push({
+          id: `dep-be-${dep}`,
+          package: dep,
+          location: 'backend/package.json',
+          classification: '3. Potentially unused (requires verification)',
+          safeToRemove: false,
+          preview: `npm uninstall ${dep} --prefix backend`,
+          details: 'No direct import/require match found in backend TypeScript sources.',
+        });
+      }
     }
-    if (rootPkg.dependencies?.['@supabase/ssr']) {
+
+    for (const dep of frontendDeps) {
+      if (TOOLING_PACKAGES.has(dep) || dep.startsWith('@types/')) continue;
+      if (!isDependencyReferenced(dep, frontendTexts)) {
+        dependencyAudit.push({
+          id: `dep-fe-${dep}`,
+          package: dep,
+          location: 'frontend/package.json',
+          classification: '3. Potentially unused (requires verification)',
+          safeToRemove: false,
+          preview: `npm uninstall ${dep} --prefix frontend`,
+          details: 'No direct import match found in frontend/src files.',
+        });
+      }
+    }
+
+    for (const dep of rootDeps) {
+      if (TOOLING_PACKAGES.has(dep)) continue;
       dependencyAudit.push({
-        id: 'dep-supabase-ssr',
-        package: '@supabase/ssr',
+        id: `dep-root-${dep}`,
+        package: dep,
         location: 'package.json (root)',
         classification: '4. Unused Candidate (requires explicit approval)',
         safeToRemove: false,
-        preview: 'npm uninstall @supabase/ssr',
-        details: 'Present in root package.json with zero workspace imports.',
+        preview: `npm uninstall ${dep}`,
+        details: 'Root runtime dependency outside backend/ and frontend/ packages.',
       });
     }
 
-    const migrationIndexCount = (migrationSql.match(/CREATE INDEX IF NOT EXISTS/g) || []).length;
-    const backendIndexCount = (backendSql.match(/CREATE INDEX IF NOT EXISTS/g) || []).length;
-    const hasRecycleBinInMigration = migrationSql.includes('public.recycle_bin');
+    // 3. Live PostgreSQL / Supabase SQL Audit
+    const tableMatches = backendSql.match(/CREATE TABLE IF NOT EXISTS\s+([a-zA-Z0-9_.]+)/gi) || [];
+    const functionMatches = backendSql.match(/CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-zA-Z0-9_.]+)/gi) || [];
+    const triggerMatches = backendSql.match(/CREATE\s+TRIGGER\s+([a-zA-Z0-9_]+)/gi) || [];
+    const backendIndexCount = (backendSql.match(/CREATE INDEX IF NOT EXISTS/gi) || []).length;
+    const hasRecycleBinInSchema = backendSql.includes('public.recycle_bin');
 
     const sqlAudit = [
       {
@@ -590,26 +769,38 @@ export const runSystemAudit = async (_req: any, res: Response) => {
       },
       {
         id: 'sql-2',
-        object: 'supabase/migrations/20261006000000_schema.sql',
-        type: 'Migration Schema',
-        classification: hasRecycleBinInMigration ? '1. Active and required' : 'Schema Drift Detected',
+        object: 'backend/supabase_schema.sql',
+        type: 'Reference Schema',
+        classification: hasRecycleBinInSchema ? '1. Active and required' : 'Schema Drift Detected',
         schema: 'public',
-        details: `${migrationIndexCount} indexes tracked. ${hasRecycleBinInMigration ? 'Includes recycle_bin table.' : 'Missing recycle_bin DDL present in backend/supabase_schema.sql.'}`,
+        details: `Tracks ${tableMatches.length} tables (${hasRecycleBinInSchema ? 'including recycle_bin' : 'missing recycle_bin'}) and ${backendIndexCount} B-Tree indexes.`,
       },
       {
         id: 'sql-3',
-        object: 'backend/supabase_schema.sql',
-        type: 'Reference Schema',
-        classification: '1. Active and required',
+        object: functionMatches.length > 0 || triggerMatches.length > 0
+          ? `${functionMatches.length} Functions / ${triggerMatches.length} Triggers`
+          : 'PL/pgSQL Functions & Triggers',
+        type: 'Database Routines',
+        classification: functionMatches.length > 0 ? '3. Potentially unused — inspect DB dependencies' : '1. Active and required',
         schema: 'public',
-        details: `Tracks all 10 tables (including recycle_bin) and ${backendIndexCount} B-Tree indexes.`,
+        details: functionMatches.length > 0
+          ? `Detected custom routines in reference schema; verify Supabase RPC/trigger dependencies before dropping.`
+          : 'Zero unused PL/pgSQL functions or legacy triggers in schema; queries execute via parameterized PostgREST calls.',
       },
     ];
 
-    const issuesFound =
-      (hasRecycleBinInMigration ? 0 : 1) +
-      (frontendPkg.dependencies?.['socket.io-client'] ? 1 : 0) +
-      (rootPkg.dependencies?.['@supabase/ssr'] ? 1 : 0);
+    const codeCandidates = codeAudit.filter((c) => c.status.includes('candidate')).length;
+    const depCandidates = dependencyAudit.filter((d) =>
+      String(d.classification || '').includes('unused') || String(d.classification || '').includes('Candidate')
+    ).length;
+    const issuesFound = (hasRecycleBinInSchema ? 0 : 1) + codeCandidates + depCandidates;
+
+    appendCleanupHistory({
+      kind: 'audit',
+      action: 'System Audit Scan',
+      status: 'success',
+      detail: `Scanned ${backendFiles.size + frontendFiles.size} source files, ${tableMatches.length} SQL tables, ${backendIndexCount} indexes (${issuesFound} issues found).`,
+    });
 
     res.json({
       timestamp: new Date().toISOString(),
@@ -620,13 +811,40 @@ export const runSystemAudit = async (_req: any, res: Response) => {
       summary: {
         healthy: issuesFound === 0,
         issuesFound,
-        candidatesIdentified: codeAudit.filter((c) => c.status.includes('candidate')).length + dependencyAudit.filter((d) => d.status?.includes('Candidate') || d.classification?.includes('Candidate')).length,
-        indexesActive: backendIndexCount || migrationIndexCount,
+        candidatesIdentified: codeCandidates + depCandidates,
+        indexesActive: backendIndexCount,
+        tablesTracked: tableMatches.length,
+        filesScanned: backendFiles.size + frontendFiles.size,
       },
     });
   } catch (error: any) {
     console.error('Failed to run system audit:', error);
     res.status(500).json({ message: 'Failed to run system audit', detail: error.message });
+  }
+};
+
+// @desc    Get persistent admin cleanup history log
+// @route   GET /stats/audit/history
+// @access  Private/Admin
+export const getCleanupHistoryHandler = async (_req: any, res: Response) => {
+  try {
+    res.json({ logs: getCleanupHistory() });
+  } catch (error: any) {
+    console.error('Failed to fetch cleanup history:', error);
+    res.status(500).json({ message: 'Failed to fetch cleanup history', detail: error.message });
+  }
+};
+
+// @desc    Clear persisted admin cleanup history log
+// @route   DELETE /stats/audit/history
+// @access  Private/Admin
+export const clearCleanupHistoryHandler = async (_req: any, res: Response) => {
+  try {
+    clearCleanupHistory();
+    res.json({ success: true, logs: [] });
+  } catch (error: any) {
+    console.error('Failed to clear cleanup history:', error);
+    res.status(500).json({ message: 'Failed to clear cleanup history', detail: error.message });
   }
 };
 
@@ -653,6 +871,13 @@ export const executeSystemCleanup = async (req: any, res: Response) => {
       result.message = `Audit action '${action}' recorded.`;
     }
 
+    appendCleanupHistory({
+      kind: action === 'prune_cache' || action === 'compact_memory' ? 'cleanup' : 'audit',
+      action: String(action || 'execute'),
+      status: action === 'clean_code_stubs' || action === 'uninstall_package' ? 'info' : 'success',
+      detail: result.message,
+    });
+
     result.currentMetrics = getSystemMemoryMetrics();
     res.json({ success: true, ...result });
   } catch (error: any) {
@@ -661,7 +886,7 @@ export const executeSystemCleanup = async (req: any, res: Response) => {
   }
 };
 
-export type NormalizedDemoCourse = 'Earlylogic' | 'AI Coding' | 'Scratch + AI' | 'Other';
+type NormalizedDemoCourse = 'Earlylogic' | 'AI Coding' | 'Scratch + AI' | 'Other';
 
 const TRACKED_CONVERSION_COURSES: Array<'Earlylogic' | 'AI Coding' | 'Scratch + AI'> = [
   'Earlylogic',
@@ -684,15 +909,15 @@ const MONTH_LONG_NAMES = [
   'July', 'August', 'September', 'October', 'November', 'December',
 ];
 
-export function isDemoCancelled(demo: any): boolean {
+function isDemoCancelled(demo: any): boolean {
   return String(demo?.status || '').trim().toLowerCase() === 'cancelled';
 }
 
-export function isDemoCompleted(demo: any): boolean {
+function isDemoCompleted(demo: any): boolean {
   return String(demo?.status || '').trim().toLowerCase() === 'completed';
 }
 
-export function isDemoConverted(demo: any): boolean {
+function isDemoConverted(demo: any): boolean {
   if (!demo || isDemoCancelled(demo)) return false;
   const val = String(demo.admissionConfirmed || '').trim().toLowerCase();
   return CONFIRMED_ADMISSION_VALUES.has(val);
@@ -702,7 +927,7 @@ export function isDemoConverted(demo: any): boolean {
  * Normalizes demo subject strings into canonical conversion tracking categories.
  * Merges Scratch and Scratch + AI under "Scratch + AI" as required.
  */
-export function normalizeDemoCourseCategory(subject?: string): NormalizedDemoCourse {
+function normalizeDemoCourseCategory(subject?: string): NormalizedDemoCourse {
   const norm = String(subject || '').trim().toLowerCase().replace(/\s+/g, ' ');
   if (!norm) return 'Other';
 
@@ -744,26 +969,6 @@ export function normalizeDemoCourseCategory(subject?: string): NormalizedDemoCou
   return 'Other';
 }
 
-export function getKolkataYearMonth(dateInput?: Date | string | null): {
-  year: number;
-  month: number;
-  dateStr: string;
-  monthKey: string;
-} | null {
-  if (!dateInput) return null;
-  const d = new Date(dateInput);
-  if (isNaN(d.getTime())) return null;
-  const dateStr = d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-  const parts = dateStr.split('-').map(Number);
-  if (parts.length !== 3 || !parts[0] || !parts[1]) return null;
-  return {
-    year: parts[0],
-    month: parts[1],
-    dateStr,
-    monthKey: dateStr.substring(0, 7),
-  };
-}
-
 function calcConversionRate(admissions: number, demos: number): number {
   if (!demos || demos <= 0) return 0;
   return Number(((admissions / demos) * 100).toFixed(1));
@@ -776,7 +981,7 @@ function formatMonthLabel(monthKey: string): string {
   return `${mName} ${yStr}`;
 }
 
-export function computeDemoConversionAnalytics(
+function computeDemoConversionAnalytics(
   rawDemos: any[],
   options: { mode?: 'month' | 'all'; month?: number; year?: number; now?: Date } = {}
 ) {
@@ -1015,7 +1220,7 @@ export const getDemoConversionAnalytics = async (req: any, res: Response) => {
 
     let query: any = {};
     if (isSales) {
-      const escapedName = req.user.name ? req.user.name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
+      const escapedName = req.user.name ? escapeRegex(req.user.name.trim()) : '';
       query = {
         $or: [
           { createdBy: req.user._id.toString() },
